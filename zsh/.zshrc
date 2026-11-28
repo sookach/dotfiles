@@ -67,7 +67,7 @@ function yy() {
 () {
   local -a c=(
     16 'fg:-1' 'bg:-1'
-    'hl:#ffffff:bold:underline' 'fg+:#ffffff:bold' 'g+:#2a2a2a' 'hl+:#ffffff:bold:underline'
+    'hl:#ffffff:bold:underline' 'fg+:#ffffff:bold' 'bg+:#2a2a2a' 'hl+:#ffffff:bold:underline'
     'gutter:#1a1a1a' 'query:#ffffff:regular' 'disabled:#808080' 'info:#585858'
     'border:#2a2a2a' 'separator:#2a2a2a' 'scrollbar:#585858' 'label:#808080'
     'prompt:#e0e0e0:bold' 'pointer:#ffffff:bold' 'marker:#ffffff:bold' 'spinner:#b8b8b8'
@@ -77,7 +77,7 @@ function yy() {
   [[ ${FZF_DEFAULT_OPTS-} == *"$opt"* ]] || export FZF_DEFAULT_OPTS="${FZF_DEFAUlT_OPTS:+$FZF_DEFAULT_OPTS }$opt"
 }
 
-# fzf-tab ignores FZF_DEfAULT_OPTS unless asked to use it.
+# fzf-tab ignores FZF_DEFAULT_OPTS unless asked to use it.
 zstyle ':fzf-tab:*' use-fzf-default-opts yes
 
 (( $+commands[fzf] )) && source <(fzf --zsh)
