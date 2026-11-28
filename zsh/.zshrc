@@ -73,8 +73,8 @@ function yy() {
     'prompt:#e0e0e0:bold' 'pointer:#ffffff:bold' 'marker:#ffffff:bold' 'spinner:#b8b8b8'
     'header:#808080'
   )
-  local opt="--colors=${(j:,:)c}"
-  [[ ${FZF_DEFAULT_OPTS-} == *"$opt"* ]] || export FZF_DEFAULT_OPTS="${FZF_DEFAUlT_OPTS:+$FZF_DEFAULT_OPTS }$opt"
+  local opt="--color=${(j:,:)c}"
+  [[ ${FZF_DEFAULT_OPTS-} == *"$opt"* ]] || export FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS:+$FZF_DEFAULT_OPTS }$opt"
 }
 
 # fzf-tab ignores FZF_DEFAULT_OPTS unless asked to use it.

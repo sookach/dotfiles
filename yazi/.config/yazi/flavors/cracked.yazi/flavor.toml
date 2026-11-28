@@ -1,6 +1,8 @@
 #:schema https://yazi-rs.github.io/schemas/flavor.json
 
-# Cracked: pure-black neutral monochrome flavor for Yazi 25.x
+# Cracked: pure-black neutral monochrome flavor for Yazi 26.x
+# (theme schema checked against 26.9.1; keys were renamed since 25.x, so this
+# file is not written for 25.x)
 # Palette:
 #   bg        = "#000000"  float_bg  = "#080808"  cursor = "#101010"  visual = "#1A1A1A"
 #   border    = "#2A2A2A"  subtle    = "#383838"  dim    = "#585858"  muted  = "#808080"
@@ -10,10 +12,6 @@
 
 [mgr]
 cwd = { fg = "#B8B8B8", bold = true }
-
-# Hovered
-hovered         = { fg = "#FFFFFF", bg = "#1A1A1A", bold = true }
-preview_hovered = { fg = "#FFFFFF", bg = "#101010", underline = true }
 
 # Find
 find_keyword  = { fg = "#FFFFFF", bg = "#2A2A2A", bold = true, underline = true }
@@ -36,6 +34,16 @@ count_selected = { fg = "#000000", bg = "#E0E0E0", bold = true }
 # Border
 border_symbol = "│"
 border_style  = { fg = "#2A2A2A" }
+
+# : }}}
+
+
+# : Indicator (hovered row; was [mgr] hovered / preview_hovered before 26.x) {{{
+
+[indicator]
+parent  = { fg = "#FFFFFF", bg = "#1A1A1A", bold = true }
+current = { fg = "#FFFFFF", bg = "#1A1A1A", bold = true }
+preview = { fg = "#FFFFFF", bg = "#101010", underline = true }
 
 # : }}}
 
@@ -92,6 +100,7 @@ progress_error  = { fg = "#FFFFFF", bg = "#2A2A2A" }
 # : Which {{{
 
 [which]
+border          = { fg = "#2A2A2A" }
 cols            = 3
 mask            = { bg = "#080808" }
 cand            = { fg = "#FFFFFF", bold = true }
@@ -108,7 +117,7 @@ separator_style = { fg = "#383838" }
 [confirm]
 border     = { fg = "#2A2A2A" }
 title      = { fg = "#FFFFFF", bold = true }
-content    = { fg = "#E0E0E0" }
+body       = { fg = "#E0E0E0" }
 list       = { fg = "#B8B8B8" }
 btn_yes    = { fg = "#000000", bg = "#FFFFFF", bold = true }
 btn_no     = { fg = "#808080", bg = "#101010" }
@@ -190,11 +199,10 @@ hovered = { fg = "#FFFFFF", bg = "#1A1A1A", bold = true }
 # : Help menu {{{
 
 [help]
-on      = { fg = "#FFFFFF", bold = true }
-run     = { fg = "#B8B8B8" }
-desc    = { fg = "#808080" }
+border  = { fg = "#2A2A2A" }
+chord   = { fg = "#FFFFFF", bold = true }
+action  = { fg = "#B8B8B8" }
 hovered = { fg = "#FFFFFF", bg = "#1A1A1A", bold = true }
-footer  = { fg = "#000000", bg = "#E0E0E0", bold = true }
 
 # : }}}
 
@@ -203,27 +211,30 @@ footer  = { fg = "#000000", bg = "#E0E0E0", bold = true }
 
 [filetype]
 rules = [
+	# Remote files that are absent or stale
+	{ mime = "vfs/{absent,stale}", fg = "#585858" },
+
 	# Broken symlinks & dummy placeholders
-	{ name = "*",  is = "orphan", fg = "#000000", bg = "#FFFFFF", bold = true },
-	{ name = "*",  is = "dummy",  fg = "#585858", italic = true },
-	{ name = "*/", is = "dummy",  fg = "#585858", italic = true },
+	{ url = "*",  is = "orphan", fg = "#000000", bg = "#FFFFFF", bold = true },
+	{ url = "*",  is = "dummy",  fg = "#585858", italic = true },
+	{ url = "*/", is = "dummy",  fg = "#585858", italic = true },
 
 	# Symlinks
-	{ name = "*/", is = "link", fg = "#E0E0E0", bold = true, italic = true },
-	{ name = "*",  is = "link", fg = "#B8B8B8", italic = true },
+	{ url = "*/", is = "link", fg = "#E0E0E0", bold = true, italic = true },
+	{ url = "*",  is = "link", fg = "#B8B8B8", italic = true },
 
 	# Directories & executables
-	{ name = "*/", fg = "#E0E0E0", bold = true },
-	{ name = "*",  is = "exec", fg = "#FFFFFF", bold = true },
+	{ url = "*/", fg = "#E0E0E0", bold = true },
+	{ url = "*",  is = "exec", fg = "#FFFFFF", bold = true },
 
 	# Media & archives (secondary gray)
-	{ mime = "image/*", fg = "#B8B8B8" },
-	{ mime = "{audio,video}/*", fg = "#B8B8B8" },
-	{ mime = "application/{zip,rar,7z*,tar,gzip,xz,zstd,bzip*,lzma,compress,archive,cpio,arj,xar,ms-cab*}", fg = "#B8B8B8" },
+	{ mime = "**/image/*", fg = "#B8B8B8" },
+	{ mime = "**/{audio,video}/*", fg = "#B8B8B8" },
+	{ mime = "**/application/{zip,rar,7z*,tar,gzip,xz,zstd,bzip*,lzma,compress,archive,cpio,arj,xar,ms-cab*}", fg = "#B8B8B8" },
 
 	# Documents & general files
-	{ mime = "application/{pdf,doc,rtf}", fg = "#E0E0E0" },
-	{ name = "*", fg = "#E0E0E0" },
+	{ mime = "**/application/{pdf,doc,rtf}", fg = "#E0E0E0" },
+	{ url = "*", fg = "#E0E0E0" },
 ]
 
 # : }}}
@@ -922,6 +933,7 @@ conds = [
 	{ if = "sock", text = "", fg = "#585858" },
 	{ if = "sticky", text = "", fg = "#585858" },
 	{ if = "dummy", text = "", fg = "#585858" },
+	{ if = "dir & hovered", text = "", fg = "#585858" },
 	{ if = "dir", text = "", fg = "#585858" },
 	{ if = "exec", text = "", fg = "#585858" },
 	{ if = "!dir", text = "", fg = "#585858" },
