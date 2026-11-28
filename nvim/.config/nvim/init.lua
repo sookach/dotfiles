@@ -43,34 +43,17 @@ vim.keymap.set("n", "<leader>ch", function()
   vim.cmd.split(vim.env.MYVIMRC)
 end, { desc = "Open Neovim config in horizontal split" })
 
-vim.pack.add {
-  'https://github.com/scottmckendry/cyberdream.nvim.git',
-  'https://github.com/ntbbloodbath/doom-one.nvim',
-  'https://github.com/kungfusheep/mfd.nvim'
-}
 
 local extra_colors = {
   rich_lemon = "#FDF500"
 }
 
-require('cyberdream').setup {
-  transparent = true,
-  cache = false,
-  styles = {
-    sidebars = 'transparent',
-    floats = 'transparent',
-  },
-  highlights = {
-    String = { fg = extra_colors.rich_lemon },
-    Character = { fg = extra_colors.rich_lemon }
-  }
-}
-
-vim.g.doom_one_transparent_background = true
-
-require('mfd').setup { transparent = true }
+vim.g.cracked = { transparent = true }
 
 vim.cmd.colorscheme('cracked')
+
+-- greys published by colors/cracked.lua
+local palette = vim.g.cracked_palette
 
 vim.pack.add {
   'https://github.com/nvim-tree/nvim-web-devicons',
@@ -84,7 +67,7 @@ vim.pack.add {
   'https://github.com/rcarriga/nvim-notify.git',
   'https://github.com/folke/noice.nvim.git'
 }
-require('notify').setup { background_colour = '#000000' }
+require('notify').setup { background_colour = palette.bg }
 require('noice').setup {
   lsp = {
     override = {
@@ -107,10 +90,31 @@ vim.keymap.set('n', '<leader>ud', ':NoiceDismiss<cr>')
 
 vim.pack.add { 'https://github.com/nvim-lua/plenary.nvim.git' }
 vim.pack.add { 'https://github.com/mikavilpas/yazi.nvim.git' }
+require('yazi').setup {
+  yazi_floating_window_border = 'rounded',
+  highlight_groups = {
+    hovered_buffer = { bg = palette.visual },
+    hovered_buffer_in_same_directory = { bg = palette.cursor },
+  },
+  integrations = {
+    grep_in_directory = 'fzf-lua',
+    grep_in_selected_files = 'fzf-lua',
+  }
+}
 vim.keymap.set({ 'n', 'v' }, '<leader>y', ':Yazi<cr>')
 
 vim.pack.add { 'https://github.com/ibhagwan/fzf-lua.git' }
 local fzf = require('fzf-lua')
+fzf.setup {
+  -- Hand the colorscheme's FzfLuaFzf* colors to fzf; without this fzf draws
+  -- its own 256-color scheme. Matches also get bold + underline, because there
+  -- color alone is too close to normal text.
+  fzf_colors = {
+    true,
+    ['hl'] = { 'fg', 'FzfLuaFzfMatch', 'bold', 'underline' },
+    ['hl+'] = { 'fg', 'FzfLuaFzfMatch', 'bold', 'underline' },
+  },
+}
 
 vim.keymap.set('n', '<leader>ff', fzf.files, { desc = "Find Files" })
 vim.keymap.set('n', '<leader>fg', fzf.live_grep, { desc = "Live Grep" })

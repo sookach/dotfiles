@@ -1,22 +1,34 @@
-local fg_color = '#ffffff'
-local bg_color = '#000000'
+--- Colors come from palette that colors/cracked.lua publishes, so this file
+--- must be required after `colorscheme cracked`
+local p = assert(
+  vim.g.cracked_palette,
+  'lualine-config: run `colorscheme cracked` before requiring this file`'
+)
+local fg_color = p.bright
+local bg_color = p.bg
+
+-- same tier as the theme's monotone icons
+local icon_color = p.dim
 
 local rounded_edge = {
   left = "",
   right = "",
 }
-local colors = require("cyberdream.colors").default
+-- Mode is signalled by brightness: normal rests at mid-grey, insert/replace go
+-- pure white, visual and command sit in between.
 local mode_color = function()
   local mode_colors = {
-    n = colors.blue,
-    i = colors.green,
-    v = colors.magenta,
-    V = colors.magenta,
-    c = colors.red,
+    n = p.muted,
+    i = p.bright,
+    v = p.secondary,
+    V = p.secondary,
+    ['\22'] = p.secondary,
+    R = p.bright,
+    c = p.fg,
   }
 
   return {
-    fg = mode_colors[vim.fn.mode()] or colors.blue,
+    fg = mode_colors[vim.fn.mode()] or p.muted,
     bg = bg_color,
     gui = 'bold',
   }
@@ -29,7 +41,7 @@ vim.api.nvim_set_hl(0, "LualineTabActive", {
 })
 
 vim.api.nvim_set_hl(0, "LualineTabInactive", {
-  fg = colors.grey,
+  fg = icon_color,
   bg = fg_color,
 })
 
@@ -96,7 +108,7 @@ return {
           return ''
         end,
         color = {
-          fg = colors.orange,
+          fg = icon_color,
           bg = bg_color,
           gui = 'bold',
         },
@@ -120,7 +132,7 @@ return {
           return ''
         end,
         color = {
-          fg = colors.pink,
+          fg = icon_color,
           bg = bg_color,
           gui = 'bold',
         },
@@ -139,7 +151,7 @@ return {
         'fileformat',
         separator = nil,
         color = {
-          fg = colors.yellow,
+          fg = icon_color,
           bg = bg_color,
           gui = 'bold',
         },
@@ -168,7 +180,7 @@ return {
         end,
         seperator = nil,
         color = {
-          fg = colors.green,
+          fg = icon_color,
           bg = bg_color,
           gui = 'bold',
         },

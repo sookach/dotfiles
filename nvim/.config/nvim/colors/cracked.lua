@@ -1,21 +1,27 @@
--- Crack: pure black neutral monochrome (standalone, zero plugin dependencies)
+-- Cracked: pure black neutral monochrome (standalone, zero plugin dependencies)
 
 vim.cmd('highlight clear')
 if vim.fn.exists('syntax_on') == 1 then
   vim.cmd('syntax reset')
 end
 vim.o.background = 'dark'
-vim.g.colors_name = 'crack'
+vim.g.colors_name = 'cracked'
+
+local user_cfg = type(vim.g.cracked) == 'table' and
+    vim.g.cracked or (type(vim.g.crack) == 'table' and vim.g.crack or {})
+
 
 local cfg = vim.tbl_extend('force', {
   transparent = false,
   transparent_floats = true,
   no_italic = false,
-  accessibility_contrast = 0, -- 0..10 WCAG contrast boost toward 7.0:1 AAA
+  accessibility_contrast = 0, -- 0..10: lifts each grey toward its own WCAG target (contrast_targets)
   cursor_sync = false,        -- sync terminal cursor color per mode via OSC 12
-}, type(vim.g.crack) == 'table' and vim.g.crack or {})
+}, user_cfg)
 
-if vim.g.crack_transparent ~= nil then
+if vim.g.cracked_transparent ~= nil then
+  cfg.transparent = vim.g.cracked_transparent
+elseif vim.g.crack_transparent ~= nil then
   cfg.transparent = vim.g.crack_transparent
 end
 
@@ -92,32 +98,41 @@ local function scale_to_contrast(src_hex, bg_surfaces, target, t)
   return rgb_to_hex(r + (1 - r) * k, g + (1 - g) * k, b + (1 - b) * k)
 end
 
+-- Contrast each tier reaches at accessibility_contrast = 10, measured against
+-- the darkest-to-lightest editor surfaces. Each tier has its own target so the
+-- ramp stays ordered; one shared target collapses every grey onto the same
+-- value.
+local contrast_targets = {
+  border    = 2.0, -- window borders
+  subtle    = 3.0, -- line numbers, whitespace
+  dim       = 4.5, -- comments (WCAG AA text)
+  muted     = 7.1, -- punctuation (WCAG AAA text)
+  secondary = 7.1,
+  fg        = 7.1,
+  bright    = 7.1,
+}
+
 local function compute_palette(palette, level)
   level = math.max(0, math.min(10, tonumber(level) or 0))
   if level == 0 then return vim.deepcopy(palette) end
 
   local out = vim.deepcopy(palette)
   local surfaces = { palette.bg, palette.float_bg, palette.cursor }
-  local fg_keys = {
-    'border',
-    'subtle',
-    'dim',
-    'muted',
-    'secondary',
-    'fg',
-    'bright',
-  }
   local t = level / 10.0
 
-  for _, key in ipairs(fg_keys) do
+  for key, target in pairs(contrast_targets) do
     if palette[key] then
-      out[key] = scale_to_contrast(palette[key], surfaces, 7.1, t)
+      out[key] = scale_to_contrast(palette[key], surfaces, target, t)
     end
   end
   return out
 end
 
 local c = compute_palette(base_palette, cfg.accessibility_contrast)
+
+-- Published so other config (statusline, plugin setup) can reuse the computed
+-- greys
+vim.g.cracked_palette = c
 
 local surface_bg = cfg.transparent and 'NONE' or c.bg
 local float_bg = (cfg.transparent and cfg.transparent_floats) and 'NONE' or c.float_bg
@@ -219,11 +234,20 @@ hi('SpellCap', { underdotted = true, sp = c.muted })
 hi('SpellRare', { underdotted = true, sp = c.dim })
 hi('SpellLocal', { underdotted = true, sp = c.dim })
 
--- Diffs (luminance + strikethrough separates +/- without color)
-hi('DiffAdd', { fg = c.bright, bg = '#141414' })
-hi('DiffChange', { bg = '#0E0E0E' })
-hi('DiffDelete', { fg = c.dim, bg = '#0A0A0A', strikethrough = true })
-hi('DiffText', { fg = c.bright, bg = '#242424', bold = true })
+-- Diffs (luminance + strikethrough separates +/- without color).
+-- Background step up in brightness: delete < change < add < changed text change
+-- sits above Visual (#1a1a1a): a selection replaces the diff background, so a
+-- changed line at the Visual color would hide the selection.
+local diff_bg = {
+  delete = '#0a0a0a',
+  change = '#242424',
+  add = '#2e2e2e',
+  text = '#404040'
+}
+hi('DiffAdd', { fg = c.bright, bg = diff_bg.add })
+hi('DiffChange', { bg = diff_bg.change })
+hi('DiffDelete', { fg = c.dim, bg = diff_bg.delete, strikethrough = true })
+hi('DiffText', { fg = c.bright, bg = diff_bg.text, bold = true })
 hi('Added', { fg = c.bright })
 hi('Changed', { fg = c.muted })
 hi('Removed', { fg = c.dim, strikethrough = true })
@@ -426,8 +450,10 @@ hi('DiagnosticSignOk', { fg = c.dim })
 
 -- LSP References, Hints & Semantic Tokens
 hi('LspReferenceText', { bg = c.visual })
-hi('LspReferenceRead', { bg = c.cursor })
-hi('LspReferenceWrite', { bg = c.visual, bold = true })
+hi('LspReferenceRead', { bg = c.visual })
+-- base_palette, not c: this is a surface, so accessibility_contrast must not
+-- lift it.
+hi('LspReferenceWrite', { bg = base_palette.border, bold = true })
 hi('LspSignatureActiveParameter', { fg = c.bright, bg = c.visual, bold = true })
 hi('LspCodeLens', { fg = c.dim, italic = true })
 hi('LspCodeLensSeparator', { fg = c.subtle })
@@ -463,9 +489,10 @@ hi('GitSignsStagedDelete', { fg = c.dim })
 hi('GitSignsCurrentLineBlame', { fg = c.dim, italic = true })
 hi('GitSignsAddPreview', { link = 'DiffAdd' })
 hi('GitSignsDeletePreview', { link = 'DiffDelete' })
-hi('GitSignsAddInline', { fg = c.bright, bg = '#1C1C1C', bold = true })
+-- Inline add/change marks are drawn on top of an added line, so they say above diff_bg.add
+hi('GitSignsAddInline', { fg = c.bright, bg = diff_bg.text, bold = true })
 hi('GitSignsDeleteInline', { fg = c.dim, bg = '#141414', strikethrough = true })
-hi('GitSignsChangeInline', { bg = c.visual })
+hi('GitSignsChangeInline', { bg = diff_bg.text })
 
 -- fzf-lua (overrides default pink/green/ANSI highlights)
 hi('FzfLuaNormal', { fg = c.fg, bg = float_bg })
@@ -622,6 +649,12 @@ hi('TelescopeSelectionCaret', { fg = c.bright, bg = c.visual, bold = true })
 hi('TelescopeMatching', { fg = c.bright, bold = true })
 hi('TelescopePromptPrefix', { fg = c.fg, bold = true })
 
+-- yazi.nvim
+hi('YaziFloat', { fg = c.fg, bg = float_bg })
+hi('YaziFloatBorder', { fg = c.border, bg = float_bg })
+hi('YaziBufferHovered', { bg = c.visual })
+hi('YaziBufferHoveredInSameDirectory', { bg = c.cursor })
+
 -- Terminal ANSI palette (stepped mid-grays avoid white-on-white TUI pill collisions in yazi/git)
 vim.g.terminal_color_0  = c.bg
 vim.g.terminal_color_1  = '#A8A8A8'
@@ -640,11 +673,11 @@ vim.g.terminal_color_13 = c.secondary
 vim.g.terminal_color_14 = '#C8C8C8'
 vim.g.terminal_color_15 = c.bright
 
--- Standalone monotone icon & optional OSC 12 cursor sync (replaces mfd.override_icons / enable cursor_sync)
-local augroup           = vim.api.nvim_create_augroup('CrackColorscheme', { clear = true })
+-- Standalone monotone icon & optional OSC 12 cursor sync (replaces enable cursor_sync)
+local augroup           = vim.api.nvim_create_augroup('CrackedColorscheme', { clear = true })
 
 local function apply_monotone_icons()
-  if vim.g.colors_name ~= 'crack' then return end
+  if vim.g.colors_name ~= 'cracked' then return end
 
   for _, color in ipairs({ 'Blue', 'Cyan', 'Green', 'Grey', 'Orange', 'Purple', 'Red', 'Yellow', 'Azure' }) do
     vim.api.nvim_set_hl(0, 'MiniIcons' .. color, { fg = c.dim })
@@ -666,7 +699,6 @@ local function apply_monotone_icons()
         [key] = { icon = icon.icon, color = c.dim, name = icon.name },
       })
     end
-    pcall(devicons.set_icon, overrides)
   end
 end
 
@@ -698,7 +730,7 @@ if cfg.cursor_sync then
   end
 
   local function sync_cursor()
-    if vim.g.colors_name ~= 'crack' then return end
+    if vim.g.colors_name ~= 'cracked' then return end
     local mode = vim.api.nvim_get_mode().mode:sub(1, 1)
     local hl = vim.api.nvim_get_hl(0, { name = mode_hl[mode] or 'CursorNormal' })
     if hl.bg then
