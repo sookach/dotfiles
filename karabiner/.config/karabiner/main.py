@@ -18,10 +18,6 @@ config: dict = {
                             "from": {"key_code": "caps_lock"},
                             "to": [{"key_code": "left_control"}],
                         },
-                        {
-                            "from": {"key_code": "right_shift"},
-                            "to": [{"key_code": "tab"}],
-                        },
                     ],
                 }
             ],
