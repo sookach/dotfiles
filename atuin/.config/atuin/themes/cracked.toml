@@ -1,7 +1,8 @@
 [theme]
-name = 'crack'
+name = 'cracked'
 
 [colors]
+Annotation = '#585858' # header key hings ("<esc>: exit"); unset, they use terminal bright black
 Base = '#787878'       # inactive commands & UI chrome (dimmed)
 AlertError = '#FFFFFF' # actively selected command (+ bold) & failed durations
 Important = '#FFFFFF'
