@@ -693,7 +693,7 @@ local function apply_monotone_icons()
   local ok, devicons = pcall(require, 'nvim-web-devicons')
   if ok then
     local def = devicons.get_default_icon and devicons.get_default_icon() or {}
-    devicons.set_default_icon(def.icon or '', c.dim)
+    devicons.set_default_icon(def.icon or '', c.dim, 0)
     for key, icon in pairs(devicons.get_icons()) do
       pcall(devicons.set_icon, {
         [key] = { icon = icon.icon, color = c.dim, name = icon.name },
