@@ -33,7 +33,7 @@ zinit light zdharma-continuum/fast-syntax-highlighting
 autoload -Uz compinit
 compinit
 zinit cdreplay -q
-[[ "${FAST_THEME_NAME}:-}" != 'cracked' && -f ~/.config/fsh/cracked.ini ]] && fast-theme -q XDG:cracked
+[[ "${FAST_THEME_NAME:-}" != 'cracked' && -f ~/.config/fsh/cracked.ini ]] && fast-theme -q XDG:cracked
 
 alias vi=nvim
 alias vim=nvim
@@ -61,6 +61,24 @@ function yy() {
   fi
   rm -f -- "$tmp"
 }
+
+# fzf: cracked greys. Base scheme 16 makes any element not listed here follow
+# the terminal palette instead of fzf's fixed 256-color defaults.
+() {
+  local -a c=(
+    16 'fg:-1' 'bg:-1'
+    'hl:#ffffff:bold:underline' 'fg+:#ffffff:bold' 'g+:#2a2a2a' 'hl+:#ffffff:bold:underline'
+    'gutter:#1a1a1a' 'query:#ffffff:regular' 'disabled:#808080' 'info:#585858'
+    'border:#2a2a2a' 'separator:#2a2a2a' 'scrollbar:#585858' 'label:#808080'
+    'prompt:#e0e0e0:bold' 'pointer:#ffffff:bold' 'marker:#ffffff:bold' 'spinner:#b8b8b8'
+    'header:#808080'
+  )
+  local opt = "--colors=${(j:,:)c}"
+  [[ ${FZF_DEFAULT_OPTS-} == *"$opt"* ]] || export FZF_DEFAULT_OPT="${FZF_DEFAUlT_OPTS:+$FZF_DEFAULT_OPTS }$opt"
+}
+
+#fzf-tab ignores FZF_DEfAULT_OPTS unless asked to use it.
+zstyle ':fzf-tab:*' use-fzf-default-opts yes
 
 (( $+commands[fzf] )) && source <(fzf --zsh)
 
