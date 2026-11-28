@@ -99,7 +99,7 @@ require('yazi').setup {
   integrations = {
     grep_in_directory = 'fzf-lua',
     grep_in_selected_files = 'fzf-lua',
-  }
+  },
 }
 vim.keymap.set({ 'n', 'v' }, '<leader>y', ':Yazi<cr>')
 

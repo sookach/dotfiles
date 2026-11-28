@@ -42,7 +42,7 @@ vim.api.nvim_set_hl(0, "LualineTabActive", {
 
 vim.api.nvim_set_hl(0, "LualineTabInactive", {
   fg = icon_color,
-  bg = fg_color,
+  bg = bg_color,
 })
 
 return {
@@ -178,7 +178,7 @@ return {
         function()
           return ''
         end,
-        seperator = nil,
+        separator = nil,
         color = {
           fg = icon_color,
           bg = bg_color,
