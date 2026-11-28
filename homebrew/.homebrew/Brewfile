@@ -1,0 +1,199 @@
+tap "aa1labs/tap", "https://github.com/AA1labs/homebrew-tap", trusted: { casks: ["raymate"] }
+tap "anomalyco/tap", trusted: true
+tap "asmvik/formulae", trusted: { formulae: ["skhd"] }
+tap "caezium/tap"
+tap "cristipufu/tap"
+tap "felixkratz/formulae", "https://github.com/FelixKratz/homebrew-formulae", trusted: { formulae: ["svim"] }
+tap "ibuhs/vehla", trusted: { casks: ["vehla"] }
+tap "neurosnap/tap"
+# Improved shell history for zsh, bash, fish and nushell
+brew "atuin", restart_service: :changed
+# Text processing scripting language
+brew "awk"
+# SIMD-accelerated C++ JSON parser
+brew "simdjson"
+# Language Server for Bash
+brew "bash-language-server"
+# Clone of cat(1) with syntax highlighting and Git integration
+brew "bat"
+# Python code formatter
+brew "black"
+# Data interchange format and capability-based RPC system
+brew "capnp"
+# Versatile and fast Unicode/ASCII/ANSI graphics renderer
+brew "chafa"
+# Formatting tools for C, C++, Obj-C, Java, JavaScript, TypeScript
+brew "clang-format"
+# Cross-platform make
+brew "cmake"
+# Language Server for CMake
+brew "cmake-language-server"
+# GNU File, Shell, and Text utilities
+brew "coreutils"
+# Microsoft's C++ Guidelines Support Library
+brew "cpp-gsl"
+# Simple, fast and user-friendly alternative to find
+brew "fd"
+# Play, record, convert, and stream select audio and video codecs
+brew "ffmpeg"
+# Play, record, convert, and stream many audio and video codecs
+brew "ffmpeg-full"
+# Create thumbnails for your video files
+brew "ffmpegthumbnailer"
+# Serialization library for C++, supporting Java, C#, and Go
+brew "flatbuffers"
+# Command-line fuzzy finder written in Go
+brew "fzf"
+# GitHub command-line tool
+brew "gh"
+# Distributed revision control system
+brew "git"
+# Google Testing and Mocking Framework
+brew "googletest"
+# Language server for the Go language
+brew "gopls"
+# Agent multiplexer that lives in your terminal
+brew "herdr"
+# Search tool like grep and The Silver Searcher
+brew "ripgrep"
+# Self-improving AI agent that creates skills from experience
+brew "hermes-agent"
+# Tools and libraries to manipulate images in select formats
+brew "imagemagick"
+# Serializes the output of command-line tools to structured JSON output
+brew "jc"
+# Lightweight and flexible command-line JSON processor
+brew "jq"
+# Next-gen compiler infrastructure
+brew "llvm"
+# Clone of ls with colorful output, file type icons, and more
+brew "lsd"
+# Language Server for the Lua language
+brew "lua-language-server"
+# Package manager for the Lua programming language
+brew "luarocks"
+# Language Server Protocol for Markdown
+brew "marksman"
+# Fast and user friendly build system
+brew "meson"
+# Deep clean and optimize your Mac
+brew "mole"
+# Library for a binary-based efficient data interchange format
+brew "msgpack"
+# MessagePack implementation for C++ / msgpack.org[C++]
+brew "msgpack-cxx"
+# Ambitious Vim-fork focused on extensibility and agility
+brew "neovim"
+# AI coding agent, built for the terminal
+brew "opencode"
+# Highly capable, feature-rich programming language
+brew "perl"
+# Perl language server
+brew "perlnavigator"
+# PDF rendering library (based on the xpdf-3.0 code base)
+brew "poppler"
+# Alternative to backtracking PCRE-style regular expression engines
+brew "re2"
+# SVG rendering tool and library
+brew "resvg"
+# CLI proxy to minimize LLM token consumption
+brew "rtk"
+# Safe, concurrent, practical language
+brew "rust"
+# 7-Zip is a file archiver with a high compression ratio
+brew "sevenzip"
+# Autoformat shell script source code
+brew "shfmt"
+# Organize software neatly under a single directory tree (e.g. /usr/local)
+brew "stow"
+# Modern and pretty fancy file manager for the terminal
+brew "superfile"
+# TOML toolkit written in Rust
+brew "taplo"
+# General-purpose Task-parallel Programming System using Modern C++
+brew "taskflow"
+# Rich and complete approach to parallelism in C++
+brew "tbb"
+# General purpose fuzzy finder TUI
+brew "television"
+# Parser generator tool
+brew "tree-sitter-cli"
+# Language servers for HTML, CSS, JavaScript, and JSON extracted from vscode
+brew "vscode-langservers-extracted"
+# Internet file retriever
+brew "wget"
+# C++ YAML parser and emitter for YAML 1.2 spec
+brew "yaml-cpp"
+# Blazing fast terminal file manager written in Rust, based on async I/O
+brew "yazi"
+# Download Youtube Video in Golang
+brew "youtubedr"
+# Feature-rich command-line audio/video downloader
+brew "yt-dlp"
+# Flexible and fast Zsh plugin manager
+brew "zinit"
+# Shell extension to navigate your filesystem faster
+brew "zoxide"
+# UNIX shell (command interpreter)
+brew "zsh"
+# Python language server and type checker, written in Rust
+brew "zuban"
+# A tiling window manager for macOS based on binary space partitioning.
+brew "asmvik/formulae/yabai", trusted: true
+# A window border system for macOS
+brew "felixkratz/formulae/borders", trusted: true
+# Session attach/detach for the terminal
+brew "neurosnap/tap/zmx", trusted: true
+# Stand alone ad blocker
+cask "adguard"
+# Menu bar tool to limit maximum charging percentage
+cask "aldente"
+# Free, open-source native GUI for the Mole CLI
+cask "caezium/tap/burrow", trusted: true
+cask "font-noto-nerd-font"
+cask "font-symbols-only-nerd-font"
+# Terminal emulator that uses platform-native UI and GPU acceleration
+cask "ghostty"
+# Free and open-source media player
+cask "iina"
+# Keyboard customiser
+cask "karabiner-elements"
+# GPU-based terminal emulator
+cask "kitty"
+# Tool to show what is persistently installed on the computer
+cask "knockknock"
+# Open-source firewall to block unknown outgoing connections
+cask "lulu"
+# Screenshot and screen recording tool
+cask "macshot"
+# Knowledge base that works on top of a local folder of plain text Markdown files
+cask "obsidian"
+# Finds large, unwanted files and deletes them
+cask "omnidisksweeper"
+# Replacement for Docker Desktop
+cask "orbstack"
+# Utility to uninstall apps and remove leftover files from old/uninstalled apps
+cask "pearcleaner"
+# App uninstaller and disk space cleaner
+cask "peel"
+# Peer to peer Bitorrent client
+cask "qbittorrent"
+# Hardware-accelerated GPU terminal emulator
+cask "rio"
+# WebKit-based web browser
+cask "search-browser"
+# System monitor for the menu bar
+cask "stats"
+# Native file manager with instant search, disk usage and dual panes
+cask "cristipufu/tap/strata", trusted: true
+# Mux and tag mp4 files
+cask "subler"
+# Menu bar manager
+cask "thaw"
+# Application launcher and productivity tool
+cask "tinycast"
+# VPN client for secure internet access and private browsing
+cask "windscribe"
+# Lossless audio decoder
+cask "xld"
+cargo "capnprotols"
