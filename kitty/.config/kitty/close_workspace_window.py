@@ -1,4 +1,7 @@
-"""cmd+shift+w: close this workspace's windows in this OS window (detached, not killed). See DESIGN.md."""
+"""cmd+shift+w: close this workspace's windows in this OS window (detached, not killed). See DESIGN.md.
+
+Runs inside kitty with no overlay window (DESIGN.md, "Control path").
+"""
 
 from __future__ import annotations
 
@@ -10,31 +13,22 @@ _HERE = os.environ.get("KITTY_CONFIG_DIRECTORY") or os.path.expanduser("~/.confi
 if _HERE not in sys.path:  # kittens may not have their own dir on sys.path
     sys.path.insert(0, _HERE)
 
-from workspaces import actions, kitty_remote  # noqa: E402
-from workspaces.kitten_util import quiet  # noqa: E402
+from kittens.tui.handler import result_handler  # noqa: E402
+
+from workspaces import actions  # noqa: E402
+from workspaces.kitten_util import run_in_kitty  # noqa: E402
 
 
 def main(args: list[str]) -> str:
-    try:
-        anchor = kitty_remote.anchor_id()
-        if anchor is None:
-            return ""
-        if actions.close_workspace_window(anchor) == 0:
-            print("This window is not in a workspace.")
-            input("\nPress Enter to close.")
-    except EOFError:
-        pass
-    except Exception as e:
-        print(f"close failed: {e}")
-        try:
-            input("\nPress Enter to close.")
-        except EOFError:
-            pass
+    """Unused. handle_result is marked no_ui, so kitty calls it directly and never starts a kitten process."""
     return ""
 
 
-main = quiet(main)
+def _close(kitty_win_id: int) -> None:
+    if actions.close_workspace_window(kitty_win_id) == 0:
+        raise ValueError("This window is not in a workspace.")
 
 
-if __name__ == "__main__":
-    main(sys.argv[1:])
+@result_handler(no_ui=True)
+def handle_result(args: list[str], answer: str, target_window_id: int, boss) -> None:
+    run_in_kitty(boss, target_window_id, "Close workspace window", _close)

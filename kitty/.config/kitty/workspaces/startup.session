@@ -1,3 +1,6 @@
 # kitty startup session for workspace restore. Opt-in: see kitty.conf, `startup_session`.
 # The kitten opens each workspace that was open last time in its own OS window, then exits.
-launch --type=os-window /opt/homebrew/bin/kitten /Users/suk/.config/kitty/restore_on_launch.py
+# It drives kitty with `kitten @`, so its window is launched with --allow-remote-control.
+# In a session file kitty expands ~ in --cwd but not in the program's own arguments, so the
+# window starts in the config directory and the file is named without a path.
+launch --type=os-window --allow-remote-control --cwd=~/.config/kitty kitty +launch restore_on_launch.py

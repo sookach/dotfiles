@@ -1,6 +1,8 @@
 """Startup restore (opt-in): reopen the workspaces that were open last time, one OS window each.
 
-Enabled by a `startup_session` line in kitty.conf that runs this kitten. See DESIGN.md.
+Enabled by a `startup_session` line in kitty.conf that runs this file. See DESIGN.md.
+It runs in a kitty window and drives kitty with `kitten @`, so workspaces/startup.session
+launches that window with --allow-remote-control.
 """
 
 from __future__ import annotations
@@ -22,15 +24,15 @@ from workspaces.kitten_util import quiet  # noqa: E402
 def main(args: list[str]) -> str:
     errors: list[str] = []
     for ws_id in storage.load_open_ids():
-        ws = storage.load(ws_id)
-        if ws is None:
-            continue
-        try:
+        name = ws_id
+        try:  # keep going: one broken workspace should not block the rest
+            ws = storage.load(ws_id)  # raises for a damaged file
+            if ws is None:
+                continue
+            name = ws.label
             kitty_remote.open_workspace(ws, anchor=None, new_os_window=True)
-        except (
-            Exception
-        ) as e:  # keep going: one broken workspace should not block the rest
-            errors.append(f"{ws.label}: {e}")
+        except Exception as e:
+            errors.append(f"{name}: {e}")
     if errors:
         print("Some workspaces failed to restore:")
         for e in errors:

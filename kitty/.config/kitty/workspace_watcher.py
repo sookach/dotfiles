@@ -18,7 +18,7 @@ _HERE = os.environ.get("KITTY_CONFIG_DIRECTORY") or os.path.expanduser(
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from workspaces import actions, kitty_cmd  # noqa: E402
+from workspaces import actions, kitty_cmd, kitty_remote  # noqa: E402
 
 
 def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
@@ -26,7 +26,16 @@ def on_close(boss: Any, window: Any, data: dict[str, Any]) -> None:
         user_vars = getattr(window, "user_vars", None) or {}
         ws_id = user_vars.get(kitty_cmd.VAR_WORKSPACE)
         win_id = user_vars.get(kitty_cmd.VAR_WINDOW)
-        if ws_id and win_id:
+        address = user_vars.get(kitty_cmd.VAR_HOST)
+        if not (ws_id and win_id):
+            return
+        if address:
+            # The workspace is on another machine, and kitty must not wait for it: a
+            # background process records the close there. If that fails (not connected),
+            # the window stays marked open in that machine's store.
+            with kitty_remote.inside_kitty(boss, None):
+                kitty_remote.run_in_background("", "mark_closed", ws_id, win_id, address, control=False)
+        else:
             actions.mark_closed(ws_id, win_id)
     except Exception as e:
         print(f"workspace_watcher on_close: {e}", file=sys.stderr)

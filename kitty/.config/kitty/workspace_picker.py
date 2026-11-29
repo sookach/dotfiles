@@ -3,12 +3,17 @@
 Run with no arguments for the base menu, or with `--command <name>` to run one command
 directly (the command palette and cmd+k use that). `--anchor <id>` is the window the user came
 from. The picker runs in its own tab (full window size, not zmx-backed) and ends when the
-command does.
+command does. It drives kitty with `kitten @`, so every launch of it passes
+--allow-remote-control (kitty.conf, and kitty_remote.launch_picker_os_window for cmd+n).
 
   --command select              pick a workspace to open (cmd+k, cmd+n)
   --command detached            detached windows: Enter reattaches, ctrl-x prunes, F3 prunes all
   --command kill_workspace      pick a workspace to kill
+  --command hosts               remote hosts: add, connect, open or start a workspace on one
   --command <name>              any command in workspaces/menu.py COMMANDS
+
+Once a remote host is saved, new_workspace, rename_workspace, kill_workspace and detached
+ask first which machine they are for.
 """
 
 from __future__ import annotations
@@ -38,7 +43,7 @@ def _anchor(args: list[str]) -> int | None:
     raw = _arg(args, "--anchor")
     if raw is not None and raw.isdigit():
         return int(raw)
-    return kitty_remote.anchor_id()
+    return kitty_remote.self_window_id()  # cmd+n: the picker's own window is the placeholder
 
 
 def main(args: list[str]) -> str:

@@ -1,7 +1,8 @@
 """Pure helpers for talking to kitty: argv builders and readers of `kitten @ ls` JSON.
 
 Nothing here runs a process except resolving binary paths. That is what makes it
-testable without kitty. The side-effecting code lives in kitty_remote.py.
+testable without kitty. The side-effecting code lives in kitty_remote.py. The zmx
+command line is built in hosts.py, because it depends on where the workspace lives.
 """
 
 from __future__ import annotations
@@ -10,14 +11,20 @@ import os
 import shutil
 from typing import Any
 
+KITTY_FALLBACK = "/Applications/kitty.app/Contents/MacOS/kitty"
 KITTEN_FALLBACK = "/Applications/kitty.app/Contents/MacOS/kitten"
-ZMX_FALLBACK = "/opt/homebrew/bin/zmx"
 VAR_WORKSPACE = "kitty_workspace"
 VAR_WINDOW = "kitty_window"
+VAR_HOST = "kitty_host"  # the ssh address of the workspace's machine; not set for this machine
 PLACEMENTS = ("tab", "vsplit", "hsplit")
 
 
 # ---- binaries -----------------------------------------------------------------
+
+
+def kitty_bin() -> str:
+    """kitty itself. `kitty +launch <file>` runs one of our Python files with kitty's own Python."""
+    return shutil.which("kitty") or KITTY_FALLBACK
 
 
 def kitten_bin() -> str:
@@ -25,15 +32,7 @@ def kitten_bin() -> str:
     return shutil.which("kitten") or KITTEN_FALLBACK
 
 
-def zmx_bin() -> str:
-    return shutil.which("zmx") or ZMX_FALLBACK
-
-
 # ---- argv builders ------------------------------------------------------------
-
-
-def zmx_attach_argv(win_id: str) -> list[str]:
-    return [zmx_bin(), "attach", win_id]
 
 
 def launch_argv(
@@ -41,11 +40,14 @@ def launch_argv(
     kind: str,  # "os-window" | "tab" | "window"
     cmd: list[str],
     cwd: str | None = None,
-    match: str | None = None,  # e.g. "id:12"
+    match: str | None = None,  # the tab to launch into, e.g. tab_match(12)
     location: str | None = None,
     tab_title: str | None = None,
+    user_vars: dict[str, str] | None = None,  # set on the new window as it is created
 ) -> list[str]:
     argv = ["launch", f"--type={kind}"]
+    for name, value in (user_vars or {}).items():
+        argv += ["--var", f"{name}={value}"]
     if match:
         argv += ["--match", match]
     if location:
@@ -57,18 +59,27 @@ def launch_argv(
     return argv + cmd
 
 
-def set_vars_argv(kitty_win_id: int, ws_id: str, win_id: str) -> list[str]:
-    return [
-        "set-user-vars",
-        "--match",
-        f"id:{kitty_win_id}",
-        f"{VAR_WORKSPACE}={ws_id}",
-        f"{VAR_WINDOW}={win_id}",
-    ]
+def workspace_vars(ws_id: str, win_id: str, host_address: str | None = None) -> dict[str, str]:
+    """The user variables that link a kitty window to its stored window (DESIGN.md, Linkage)."""
+    linked = {VAR_WORKSPACE: ws_id, VAR_WINDOW: win_id}
+    if host_address:
+        linked[VAR_HOST] = host_address
+    return linked
 
 
 def focus_argv(ws_id: str) -> list[str]:
     return ["focus-window", "--match", f"var:{VAR_WORKSPACE}={ws_id}"]
+
+
+def tab_match(kitty_win_id: int) -> str:
+    """Match expression for the tab that holds a kitty window.
+
+    For the commands that match tabs (`launch`, `set-tab-title`). Not `id:N`: for those
+    commands kitty looks for a tab with id N first and only falls back to window N when
+    no tab has that id. Tab ids and window ids are separate counters, so `id:<window id>`
+    can name some other tab.
+    """
+    return f"window_id:{kitty_win_id}"
 
 
 def close_argv(kitty_win_id: int) -> list[str]:
@@ -118,12 +129,17 @@ def windows_of_workspace(state: list[dict[str, Any]], ws_id: str) -> list[dict[s
     ]
 
 
-def open_window_map(state: list[dict[str, Any]], ws_id: str) -> dict[str, int]:
-    """stored win_id -> kitty window id, for this workspace's windows that are open in kitty."""
+def open_window_map(state: list[dict[str, Any]], ws_id: str, host_address: str | None = None) -> dict[str, int]:
+    """stored win_id -> kitty window id, for the windows open in kitty of the workspace `ws_id`
+    on the machine at `host_address` (None: this machine).
+
+    The machine is part of the question: a workspace on another machine can carry the same id.
+    """
     out: dict[str, int] = {}
     for w in windows_of_workspace(state, ws_id):
-        win_id = (w.get("user_vars") or {}).get(VAR_WINDOW)
-        if win_id:
+        linked = w.get("user_vars") or {}
+        win_id = linked.get(VAR_WINDOW)
+        if win_id and (linked.get(VAR_HOST) or None) == host_address:
             out[win_id] = w["id"]
     return out
 

@@ -11,6 +11,15 @@ import tempfile
 import unittest
 from unittest import mock
 
+import io
+import pathlib
+import runpy
+import shlex
+import subprocess
+import sys
+import time
+import types
+
 from workspaces import actions, kitty_cmd as kc, kitty_remote as kr, ops, storage
 from workspaces.models import STATE_DETACHED, STATE_OPEN, Tab, Window, Workspace
 
@@ -64,6 +73,58 @@ class StorageTests(_StoreTest):
             json.dump({"version": 99, "id": "ws-00000001", "label": "x", "tabs": []}, f)
         with self.assertRaises(ValueError):
             storage.load("ws-00000001")
+
+    def _write(self, name: str, text: str) -> None:
+        with open(os.path.join(self._tmp.name, name), "w") as f:
+            f.write(text)
+
+    def test_a_damaged_file_is_skipped_and_named_and_the_rest_still_list(self) -> None:
+        good = ops.new_workspace("good")
+        storage.save(good)
+        self._write("ws-00000001.json", "{ truncated")
+        self._write("ws-00000002.json", json.dumps({"version": 99, "id": "ws-00000002", "label": "x", "tabs": []}))
+        self._write("ws-00000003.json", json.dumps({"version": 1, "label": "no id", "tabs": []}))
+        self._write("ws-00000004.json", json.dumps(["not", "a", "workspace"]))
+        workspaces, problems = storage.scan()
+        self.assertEqual([w.label for w in workspaces], ["good"])
+        self.assertEqual([p.split(":")[0] for p in problems],
+                         ["ws-00000001.json", "ws-00000002.json", "ws-00000003.json", "ws-00000004.json"])
+        self.assertEqual([w.label for w in storage.list_all()], ["good"])
+
+    def test_a_file_with_values_the_code_cannot_use_is_damaged_too(self) -> None:
+        good = ops.new_workspace("good")
+        storage.save(good)
+        win = {"id": "win-00000001", "label": "w"}
+        tab = {"id": "tab-00000001", "label": "t", "windows": [win]}
+        cases = {
+            "ws-00000001": {"label": None},  # sorting by label would fail
+            "ws-00000002": {"id": "ws-0000000f"},  # claims another file's id
+            "ws-00000003": {"tabs": [dict(tab, windows=[dict(win, id="../../x")])]},  # would become a zmx session name
+            "ws-00000004": {"tabs": [dict(tab, label=7)]},
+            "ws-00000005": {"tabs": [dict(tab, windows=[dict(win, cwd=7)])]},
+            "ws-00000006": {"tabs": "none"},
+        }
+        for name, change in cases.items():
+            self._write(f"{name}.json", json.dumps({"version": 1, "id": name, "label": "x", "tabs": [tab], **change}))
+        workspaces, problems = storage.scan()
+        self.assertEqual([w.label for w in workspaces], ["good"])
+        self.assertEqual([p.split(":")[0] for p in problems], [f"{name}.json" for name in cases])
+
+    def test_loading_a_damaged_file_names_it(self) -> None:
+        self._write("ws-00000001.json", "{ truncated")
+        with self.assertRaises(storage.StoreError) as cm:
+            storage.load("ws-00000001")
+        self.assertTrue(str(cm.exception).startswith("ws-00000001.json: "))
+
+    def test_a_damaged_open_list_counts_as_empty_and_is_rewritten(self) -> None:
+        for text in ("{ truncated", json.dumps({"not": "a list"})):
+            with self.subTest(text=text):
+                self._write(storage.OPEN_FILE, text)
+                self.assertEqual(storage.load_open_ids(), [])
+                storage.add_open_id("ws-aaaaaaaa")
+                self.assertEqual(storage.load_open_ids(), ["ws-aaaaaaaa"])
+        self._write(storage.OPEN_FILE, json.dumps(["ws-aaaaaaaa", "../x", 7, "ws-bbbbbbbb"]))
+        self.assertEqual(storage.load_open_ids(), ["ws-aaaaaaaa", "ws-bbbbbbbb"])  # entries that are not ids are dropped
 
     def test_save_is_atomic_no_tmp_left(self) -> None:
         ws = ops.new_workspace("ws")
@@ -211,16 +272,19 @@ class KittyRemoteTests(unittest.TestCase):
 
     def test_launch_argv_skips_missing_cwd(self) -> None:
         argv = kc.launch_argv(
-            kind="tab", cmd=["zmx"], cwd="/nope-not-a-dir-xyz", match="id:4"
+            kind="tab", cmd=["zmx"], cwd="/nope-not-a-dir-xyz", match="window_id:4"
         )
         self.assertNotIn("--cwd", argv)
-        self.assertEqual(argv[:4], ["launch", "--type=tab", "--match", "id:4"])
+        self.assertEqual(argv[:4], ["launch", "--type=tab", "--match", "window_id:4"])
 
     def test_launch_argv_split(self) -> None:
         argv = kc.launch_argv(
-            kind="window", cmd=["zmx"], match="id:4", location="vsplit"
+            kind="window", cmd=["zmx"], match="window_id:4", location="vsplit"
         )
         self.assertEqual(argv[argv.index("--location") + 1], "vsplit")
+
+    def test_tab_match_names_the_tab_through_its_window(self) -> None:
+        self.assertEqual(kc.tab_match(12), "window_id:12")
 
     def test_placement_from_args_ignores_kitten_path(self) -> None:
         # kitty passes the kitten's own path as args[0]
@@ -232,17 +296,17 @@ class KittyRemoteTests(unittest.TestCase):
         )
         self.assertEqual(kc.placement_from_args([]), "tab")
 
-    def test_set_vars_and_focus_argv(self) -> None:
-        self.assertEqual(
-            kc.set_vars_argv(9, "ws-aaaaaaaa", "win-11111111"),
-            [
-                "set-user-vars",
-                "--match",
-                "id:9",
-                "kitty_workspace=ws-aaaaaaaa",
-                "kitty_window=win-11111111",
-            ],
+    def test_launch_argv_sets_user_vars_at_launch(self) -> None:
+        argv = kc.launch_argv(
+            kind="tab", cmd=["zmx", "attach", "win-11111111"], user_vars=kc.workspace_vars("ws-aaaaaaaa", "win-11111111")
         )
+        self.assertEqual(
+            argv,
+            ["launch", "--type=tab", "--var", "kitty_workspace=ws-aaaaaaaa", "--var", "kitty_window=win-11111111",
+             "zmx", "attach", "win-11111111"],
+        )
+
+    def test_focus_argv(self) -> None:
         self.assertEqual(
             kc.focus_argv("ws-aaaaaaaa"),
             ["focus-window", "--match", "var:kitty_workspace=ws-aaaaaaaa"],
@@ -268,6 +332,10 @@ class FakeKitty:
 
     def __call__(self, args: list[str]) -> str:
         self.calls.append(args)
+        if args[0] in ("launch", "set-tab-title") and "--match" in args:
+            # These commands match tabs, and kitty reads `id:N` as tab N before window N.
+            expr = args[args.index("--match") + 1]
+            assert not expr.startswith("id:"), f"{args[0]} --match {expr}: use kc.tab_match()"
         if args[0] == "ls":
             return json.dumps(self.ls_state)
         if args[0] == "launch":
@@ -299,12 +367,14 @@ class OpenWorkspaceTests(_StoreTest):
             [c[1] for c in launches], ["--type=tab", "--type=window", "--type=tab"]
         )
         self.assertIn("--match", launches[0])
-        self.assertEqual(launches[0][launches[0].index("--match") + 1], "id:1")
+        self.assertEqual(launches[0][launches[0].index("--match") + 1], "window_id:1")
         self.assertFalse(any("os-window" in c for c in launches))
-        sets = [c for c in fake.calls if c[0] == "set-user-vars"]
-        self.assertEqual(len(sets), 3)
-        for c in sets:
-            self.assertIn("kitty_workspace=" + ws.id, c)
+        # Each window is tagged by the launch that creates it; there is no second call.
+        self.assertFalse([c for c in fake.calls if c[0] == "set-user-vars"])
+        stored = [w.id for t in ws.tabs for w in t.windows]
+        for c, win_id in zip(launches, stored):
+            self.assertEqual([c[i + 1] for i, a in enumerate(c) if a == "--var"],
+                             [f"kitty_workspace={ws.id}", f"kitty_window={win_id}"])
         saved = storage.load(ws.id)
         self.assertTrue(
             all(w.state == STATE_OPEN for t in saved.tabs for w in t.windows)
@@ -330,40 +400,6 @@ class OpenWorkspaceTests(_StoreTest):
         self.assertIn(
             ["focus-window", "--match", f"var:kitty_workspace={ws.id}"], fake.calls
         )
-
-    def _anchor_with(self, state: list, parents: list | None, self_id: str) -> int | None:
-        import os as _os
-
-        def fake(args: list[str]) -> str:
-            if args[-1] == "state:overlay_parent":
-                if parents is None:
-                    raise RuntimeError("kitten @ ls failed: No matching windows for expression: state:overlay_parent")
-                return json.dumps([{"id": 1, "tabs": [{"id": 2, "windows": [{"id": i} for i in parents]}]}])
-            return json.dumps(state)
-
-        with mock.patch.dict(_os.environ, {"KITTY_WINDOW_ID": self_id}), mock.patch.object(
-            kr, "_run", side_effect=fake
-        ):
-            return kr.anchor_id()
-
-    def test_anchor_is_the_window_itself_when_not_an_overlay(self) -> None:
-        # The self-test case: the window it runs in has no overlay; another tab has one.
-        state = [{"id": 1, "tabs": [
-            {"id": 2, "windows": [{"id": 25, "user_vars": {}}]},
-            {"id": 3, "windows": [{"id": 39, "user_vars": {}}]},
-        ]}]
-        self.assertEqual(self._anchor_with(state, parents=[39], self_id="25"), 25)
-
-    def test_anchor_is_the_overlay_parent_in_the_same_tab(self) -> None:
-        # The picker overlay (id 9) sits over window 4 in the same tab.
-        state = [{"id": 1, "tabs": [
-            {"id": 2, "windows": [{"id": 4, "user_vars": {}}, {"id": 9, "user_vars": {}}]},
-        ]}]
-        self.assertEqual(self._anchor_with(state, parents=[4], self_id="9"), 4)
-
-    def test_anchor_falls_back_to_self_when_nothing_has_an_overlay(self) -> None:
-        state = [{"id": 1, "tabs": [{"id": 2, "windows": [{"id": 7, "user_vars": {}}]}]}]
-        self.assertEqual(self._anchor_with(state, parents=None, self_id="7"), 7)
 
     def test_kill_tolerates_window_already_closed_by_zmx_kill(self) -> None:
         # zmx kill ends the shell, kitty closes the window, then close-window finds nothing.
@@ -423,7 +459,7 @@ class OpenWorkspaceTests(_StoreTest):
             )
         launches = [c for c in fake.calls if c[0] == "launch"]
         self.assertEqual(len(launches), 1)
-        self.assertEqual(launches[0][launches[0].index("--match") + 1], "id:5")
+        self.assertEqual(launches[0][launches[0].index("--match") + 1], "window_id:5")
         self.assertEqual(len(storage.load(ws.id).tabs), 1)
         self.assertIn(["close-window", "--match", "id:5"], fake.calls)
 
@@ -604,7 +640,7 @@ class NewBehaviourTests(_StoreTest):
         launches = [c_ for c_ in fake.calls if c_[0] == "launch"]
         self.assertEqual(len(launches), 1)
         self.assertEqual(launches[0][1], "--type=window")
-        self.assertEqual(launches[0][launches[0].index("--match") + 1], "id:5")
+        self.assertEqual(launches[0][launches[0].index("--match") + 1], "window_id:5")
         states = {w.id: w.state for t in storage.load(ws.id).tabs for w in t.windows}
         self.assertEqual(states[b.id], STATE_OPEN)
         self.assertEqual(states[c.id], STATE_DETACHED)  # only the one chosen came back
@@ -616,7 +652,7 @@ class NewBehaviourTests(_StoreTest):
             kr.reattach_window(ws.id, c.id)
         launches = [c_ for c_ in fake.calls if c_[0] == "launch"]
         self.assertEqual(launches[0][1], "--type=tab")
-        self.assertEqual(launches[0][launches[0].index("--match") + 1], "id:5")
+        self.assertEqual(launches[0][launches[0].index("--match") + 1], "window_id:5")
 
     def test_reattach_refuses_a_closed_workspace_and_an_open_window(self) -> None:
         ws, a, b, c, state = self._reattach_fixture()
@@ -667,7 +703,7 @@ class NewBehaviourTests(_StoreTest):
         self.assertEqual(
             [c[1] for c in launches], ["--type=os-window", "--type=window"]
         )
-        self.assertEqual(launches[1][launches[1].index("--match") + 1], "id:101")
+        self.assertEqual(launches[1][launches[1].index("--match") + 1], "window_id:101")
         self.assertIn(storage.load_open_ids(), [[ws.id]])
 
     def test_kill_workspace_closes_windows_anchor_last_and_deletes(self) -> None:
@@ -828,7 +864,7 @@ class NewBehaviourTests(_StoreTest):
         with mock.patch.object(kr, "_run", side_effect=fake):
             kr.open_workspace(ws, anchor=5, close_window=8)
         self.assertEqual(fake.calls[-1], ["close-window", "--match", "id:8"])
-        self.assertTrue(any(c_[0] == "launch" and "id:5" in c_ for c_ in fake.calls))  # opened into the anchor
+        self.assertTrue(any(c_[0] == "launch" and "window_id:5" in c_ for c_ in fake.calls))  # opened into the anchor
 
         other = ops.new_workspace("open one")
         w = ops.add_window(other, "w", None)
@@ -850,6 +886,17 @@ class ChooseTests(unittest.TestCase):
         args = ch.fzf_args("detached> ", expect=("ctrl-x", "f3"))
         self.assertEqual(args[args.index("--expect") + 1], "ctrl-x,f3")
         self.assertEqual(args[args.index("--with-nth") + 1], "2..")
+
+    def test_a_header_is_passed_to_fzf_and_printed_by_the_numbered_prompt(self) -> None:
+        from workspaces import choose as ch
+
+        self.assertNotIn("--header", ch.fzf_args("x> "))
+        args = ch.fzf_args("x> ", header="skipped ws-00000001.json: broken")
+        self.assertEqual(args[args.index("--header") + 1], "skipped ws-00000001.json: broken")
+        with mock.patch.object(ch, "fzf_bin", return_value=None), mock.patch("builtins.input", return_value="1"), \
+                mock.patch("builtins.print") as out:
+            self.assertEqual(ch.choose(["a"], "x> ", header="skipped ws-00000001.json: broken"), (None, 0))
+        self.assertEqual(out.call_args_list[0][0][0], "skipped ws-00000001.json: broken")
 
     def test_parse_fzf_output(self) -> None:
         from workspaces import choose as ch
@@ -905,6 +952,411 @@ class RestoreFidelityTests(_StoreTest):
         self.assertEqual([w.placement for w in storage.load(ws.id).tabs[0].windows], [None, None])
 
 
+class NewWindowTests(_StoreTest):
+    def test_split_and_tab_launch_into_the_tab_holding_the_anchor_window(self) -> None:
+        ws = ops.new_workspace("api")
+        a = ops.add_window(ws, "editor", None)
+        storage.save(ws)
+        # Window 3 sits in tab 2; a different tab also has id 3.
+        state = [{"id": 1, "tabs": [
+            {"id": 2, "windows": [{"id": 3, "user_vars": {"kitty_workspace": ws.id, "kitty_window": a.id}}]},
+            {"id": 3, "windows": [{"id": 4, "user_vars": {}}]},
+        ]}]
+        fake = FakeKitty(state)
+        with mock.patch.object(kr, "_run", side_effect=fake):
+            actions.new_window(3, where="vsplit")
+            actions.new_window(3, where="tab")
+        launches = [c for c in fake.calls if c[0] == "launch"]
+        self.assertEqual([c[1] for c in launches], ["--type=window", "--type=tab"])
+        for c in launches:
+            self.assertEqual(c[c.index("--match") + 1], "window_id:3")
+        saved = storage.load(ws.id)
+        self.assertEqual([len(t.windows) for t in saved.tabs], [2, 1])  # split joined a's tab
+
+    def test_a_new_tab_or_split_starts_in_the_directory_kitty_reports_for_its_source_window(self) -> None:
+        ws = ops.new_workspace("api")
+        a = ops.add_window(ws, "editor", None)
+        storage.save(ws)
+        here = self._tmp.name  # a directory that exists on this machine
+        linked = {"kitty_workspace": ws.id, "kitty_window": a.id}
+        fake = FakeKitty([{"id": 1, "tabs": [{"id": 2, "windows": [{"id": 3, "cwd": here, "user_vars": linked}]}]}])
+        with mock.patch.object(kr, "_run", side_effect=fake):
+            actions.new_window(3, where="vsplit")
+            actions.new_window(3, where="tab")
+        launches = [c for c in fake.calls if c[0] == "launch"]
+        self.assertEqual([c[c.index("--cwd") + 1] for c in launches], [here, here])
+        saved = storage.load(ws.id)
+        self.assertEqual([w.cwd for t in saved.tabs for w in t.windows], [None, here, here])
+
+
+class FakeBoss:
+    """Stands in for kitty's Boss: runs call_remote_control against a FakeKitty and records show_error."""
+
+    def __init__(self, fake: "FakeKitty", window_ids: tuple[int, ...] = ()) -> None:
+        self.fake = fake
+        self.window_id_map = {i: f"<kitty window {i}>" for i in window_ids}
+        self.self_windows: list[object] = []
+        self.errors: list[tuple[str, str]] = []
+        self.shown_while_handling_an_exception = False
+
+    def call_remote_control(self, self_window: object, args: tuple[str, ...]) -> object:
+        self.self_windows.append(self_window)
+        return self.fake(list(args))
+
+    def show_error(self, title: str, msg: str) -> None:
+        # kitty's error window offers a traceback when called while an exception is being handled.
+        if sys.exc_info()[0] is not None:
+            self.shown_while_handling_an_exception = True
+        self.errors.append((title, msg))
+
+
+class InsideKittyTests(_StoreTest):
+    def test_run_goes_through_the_boss_inside_the_block_and_a_subprocess_outside(self) -> None:
+        fake = FakeKitty([{"id": 1, "tabs": []}])
+        boss = FakeBoss(fake, window_ids=(7,))
+        with mock.patch.object(kr.subprocess, "run") as sub_run:
+            with kr.inside_kitty(boss, 7):
+                self.assertEqual(kr.ls(), [{"id": 1, "tabs": []}])
+            sub_run.assert_not_called()
+            self.assertEqual(boss.self_windows, ["<kitty window 7>"])
+            sub_run.return_value = mock.Mock(returncode=0, stdout="[]", stderr="")
+            self.assertEqual(kr.ls(), [])
+            self.assertEqual(sub_run.call_args[0][0][1:], ["@", "ls"])
+
+    def test_block_ends_even_when_the_command_fails(self) -> None:
+        boss = FakeBoss(FakeKitty([]))
+        boss.call_remote_control = mock.Mock(side_effect=ValueError("No matching windows for expression: id:9"))
+        with self.assertRaises(RuntimeError) as cm, kr.inside_kitty(boss, None):
+            kr._run(["close-window", "--match", "id:9"])
+        self.assertIn("No matching windows", str(cm.exception))
+        self.assertIsNone(kr._inside)
+
+    def test_a_window_that_is_already_gone_is_tolerated_inside_kitty_too(self) -> None:
+        boss = FakeBoss(FakeKitty([]))
+        boss.call_remote_control = mock.Mock(side_effect=ValueError("No matching windows for expression: id:9"))
+        with kr.inside_kitty(boss, None):
+            kr.run_close(9)  # must not raise
+
+    def test_non_text_results_become_empty_output(self) -> None:
+        boss = FakeBoss(FakeKitty([]))
+        boss.call_remote_control = mock.Mock(return_value=None)
+        with kr.inside_kitty(boss, None):
+            self.assertEqual(kr._run(["close-window", "--match", "id:1"]), "")
+
+    def test_picker_os_window_is_granted_remote_control(self) -> None:
+        fake = FakeKitty([])
+        with mock.patch.object(kr, "_run", side_effect=fake):
+            kr.launch_picker_os_window()
+        argv = fake.calls[0]
+        self.assertEqual(argv[:3], ["launch", "--type=os-window", "--allow-remote-control"])
+        self.assertEqual(os.path.basename(argv[3]), "kitty")
+        self.assertEqual(argv[4], "+launch")
+        self.assertTrue(argv[5].endswith("workspace_picker.py"))
+        self.assertEqual(argv[6:], ["--command", "select"])
+
+    def test_zmx_kill_wait_is_bounded(self) -> None:
+        with mock.patch.object(actions.subprocess, "run", side_effect=subprocess.TimeoutExpired("zmx", 5)) as run:
+            actions._kill_zmx("win-11111111")  # a hung zmx must not raise or block
+        self.assertEqual(run.call_args.kwargs["timeout"], actions.ZMX_KILL_TIMEOUT)
+
+
+CONFIG_DIR = pathlib.Path(__file__).resolve().parent.parent
+
+
+def load_kitten(name: str) -> dict:
+    """Load a kitten file the way kitty does: exec its source, with kitty's own module stubbed."""
+    def result_handler(no_ui: bool = False, **kw: object):
+        def wrap(f):
+            f.no_ui = no_ui
+            return f
+        return wrap
+
+    stub = types.ModuleType("kittens.tui.handler")
+    stub.result_handler = result_handler
+    stubs = {"kittens": types.ModuleType("kittens"), "kittens.tui": types.ModuleType("kittens.tui"), "kittens.tui.handler": stub}
+    path = CONFIG_DIR / name
+    g: dict = {"__name__": "kitten"}
+    with mock.patch.dict(sys.modules, stubs), mock.patch.object(sys, "path", list(sys.path)):
+        exec(compile(path.read_text(), str(path), "exec"), g)
+    return g
+
+
+class KittenFileTests(_StoreTest):
+    """Each key-bound kitten file, run the way kitty runs it: handle_result(args, answer, window id, boss)."""
+
+    def _one_window_workspace(self) -> tuple[Workspace, Window, list]:
+        ws = ops.new_workspace("api")
+        a = ops.add_window(ws, "editor", None)
+        storage.save(ws)
+        state = [{"id": 1, "tabs": [{"id": 2, "title": "shell", "windows": [
+            {"id": 5, "user_vars": {"kitty_workspace": ws.id, "kitty_window": a.id}},
+            {"id": 6, "user_vars": {}}]}]}]
+        return ws, a, state
+
+    def test_keybound_kittens_have_no_ui_and_the_rename_kittens_keep_their_overlay(self) -> None:
+        for name in ("new_window.py", "window_kill.py", "close_workspace_window.py", "new_workspace_window.py"):
+            with self.subTest(kitten=name):
+                kitten = load_kitten(name)
+                self.assertTrue(kitten["handle_result"].no_ui)
+                self.assertTrue(callable(kitten["main"]))  # kitty looks up `main` even when it never calls it
+        for name in ("workspace_rename.py", "workspace_tab_rename.py"):
+            with self.subTest(kitten=name):
+                kitten = load_kitten(name)
+                self.assertFalse(getattr(kitten["handle_result"], "no_ui", False))
+                self.assertTrue(callable(kitten["main"]))
+
+    def test_new_window_splits_inside_kitty_without_a_subprocess(self) -> None:
+        ws, a, state = self._one_window_workspace()
+        boss = FakeBoss(FakeKitty(state), window_ids=(5,))
+        with mock.patch.object(kr.subprocess, "run") as sub_run:
+            load_kitten("new_window.py")["handle_result"](["new_window.py", "vsplit"], None, 5, boss)
+        sub_run.assert_not_called()
+        self.assertEqual(boss.errors, [])
+        launch = [c for c in boss.fake.calls if c[0] == "launch"][0]
+        self.assertEqual(launch[1], "--type=window")
+        self.assertEqual(launch[launch.index("--match") + 1], "window_id:5")
+        self.assertEqual(launch[launch.index("--location") + 1], "vsplit")
+        self.assertEqual(len(storage.load(ws.id).tabs[0].windows), 2)
+        self.assertIsNone(kr._inside)
+
+    def test_a_failure_is_shown_in_kitty_and_does_not_escape(self) -> None:
+        # kitty raises SystemExit for a command line it cannot parse.
+        for failure in (ValueError("boom"), SystemExit("boom")):
+            with self.subTest(failure=type(failure).__name__):
+                boss = FakeBoss(FakeKitty([]), window_ids=(5,))
+                boss.call_remote_control = mock.Mock(side_effect=failure)
+                with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+                    load_kitten("new_window.py")["handle_result"](["new_window.py"], None, 5, boss)
+                self.assertEqual(len(boss.errors), 1)
+                self.assertEqual(boss.errors[0][0], "New workspace window")
+                self.assertIn("boom", boss.errors[0][1])
+                self.assertFalse(boss.shown_while_handling_an_exception)
+                self.assertIn("New workspace window", err.getvalue())  # also on kitty's stderr
+                self.assertIsNone(kr._inside)
+
+    def test_zmx_that_cannot_be_started_does_not_stop_the_window_closing(self) -> None:
+        ws, a, state = self._one_window_workspace()
+        boss = FakeBoss(FakeKitty(state), window_ids=(5,))
+        with mock.patch.object(actions.subprocess, "run", side_effect=FileNotFoundError("zmx")):
+            load_kitten("window_kill.py")["handle_result"](["window_kill.py"], None, 5, boss)
+        self.assertIn(["close-window", "--match", "id:5"], boss.fake.calls)
+        self.assertEqual(boss.errors, [])
+
+    def test_no_window_means_nothing_happens(self) -> None:
+        boss = FakeBoss(FakeKitty([]))
+        for name in ("new_window.py", "window_kill.py", "close_workspace_window.py"):
+            load_kitten(name)["handle_result"]([name], None, 0, boss)
+        self.assertEqual((boss.fake.calls, boss.errors), ([], []))
+
+    def test_window_kill_ends_the_session_and_closes_the_window(self) -> None:
+        ws, a, state = self._one_window_workspace()
+        boss = FakeBoss(FakeKitty(state), window_ids=(5,))
+        with mock.patch.object(actions.subprocess, "run") as zmx:
+            load_kitten("window_kill.py")["handle_result"](["window_kill.py"], None, 5, boss)
+        self.assertEqual(zmx.call_args[0][0][1:], ["kill", a.id])
+        self.assertIn(["close-window", "--match", "id:5"], boss.fake.calls)
+        self.assertEqual(storage.load(ws.id).tabs, [])
+        self.assertEqual(boss.errors, [])
+
+    def test_close_workspace_window_detaches_and_reports_a_plain_window(self) -> None:
+        ws, a, state = self._one_window_workspace()
+        boss = FakeBoss(FakeKitty(state), window_ids=(5, 6))
+        kitten = load_kitten("close_workspace_window.py")
+        kitten["handle_result"](["close_workspace_window.py"], None, 5, boss)
+        self.assertEqual([c for c in boss.fake.calls if c[0] == "close-window"], [["close-window", "--match", "id:5"]])
+        self.assertEqual(storage.load(ws.id).tabs[0].windows[0].state, STATE_DETACHED)
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+            kitten["handle_result"](["close_workspace_window.py"], None, 6, boss)
+        self.assertEqual(boss.errors, [("Close workspace window", "This window is not in a workspace.")])
+        self.assertFalse(boss.shown_while_handling_an_exception)
+
+    def test_new_workspace_window_launches_the_picker_even_with_no_window(self) -> None:
+        for target in (5, 0):
+            with self.subTest(target=target):
+                boss = FakeBoss(FakeKitty([]), window_ids=(5,))
+                load_kitten("new_workspace_window.py")["handle_result"](["new_workspace_window.py"], None, target, boss)
+                self.assertEqual(boss.errors, [])
+                self.assertEqual(boss.fake.calls[0][:3], ["launch", "--type=os-window", "--allow-remote-control"])
+
+    def test_tab_rename_asks_in_the_overlay_and_applies_inside_kitty(self) -> None:
+        ws, a, state = self._one_window_workspace()
+        kitten = load_kitten("workspace_tab_rename.py")
+        with mock.patch("builtins.input", return_value="  backend  "), mock.patch.object(kr, "_run") as run:
+            self.assertEqual(kitten["main"](["workspace_tab_rename.py"]), "backend")
+            run.assert_not_called()  # the overlay half never talks to kitty
+        boss = FakeBoss(FakeKitty(state), window_ids=(5,))
+        kitten["handle_result"](["workspace_tab_rename.py"], "backend", 5, boss)
+        self.assertEqual(storage.load(ws.id).tabs[0].label, "backend")
+        self.assertIn(["set-tab-title", "--match", "window_id:5", "backend"], boss.fake.calls)
+        self.assertEqual(boss.errors, [])
+
+    def test_workspace_rename_applies_the_answer_and_reports_a_plain_window(self) -> None:
+        ws, a, state = self._one_window_workspace()
+        kitten = load_kitten("workspace_rename.py")
+        boss = FakeBoss(FakeKitty(state), window_ids=(5, 6))
+        kitten["handle_result"](["workspace_rename.py"], "billing", 5, boss)
+        self.assertEqual(storage.load(ws.id).label, "billing")
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+            kitten["handle_result"](["workspace_rename.py"], "x", 6, boss)
+        self.assertEqual(boss.errors, [("Rename workspace", "This window is not in a workspace.")])
+
+    def test_a_blank_or_cancelled_name_changes_nothing(self) -> None:
+        ws, a, state = self._one_window_workspace()
+        for name in ("workspace_rename.py", "workspace_tab_rename.py"):
+            kitten = load_kitten(name)
+            with mock.patch("builtins.input", side_effect=EOFError):
+                self.assertEqual(kitten["main"]([name]), "")
+            boss = FakeBoss(FakeKitty(state), window_ids=(5,))
+            kitten["handle_result"]([name], "", 5, boss)
+            self.assertEqual((boss.fake.calls, boss.errors), ([], []))
+        self.assertEqual((storage.load(ws.id).label, storage.load(ws.id).tabs[0].label), ("api", "editor"))
+
+
+class RemoteControlConfigTests(unittest.TestCase):
+    """allow_remote_control is off, so every window that runs `kitten @` must be launched with a grant."""
+
+    DRIVERS = ("workspace_picker.py", "workspace_selftest.py", "restore_on_launch.py")
+
+    def _launch_lines(self, name: str) -> list[str]:
+        lines = (CONFIG_DIR / name).read_text().splitlines()
+        return [l for l in lines if not l.lstrip().startswith("#") and any(d in l for d in self.DRIVERS)]
+
+    def test_remote_control_is_off(self) -> None:
+        settings = [l.split() for l in (CONFIG_DIR / "kitty.conf").read_text().splitlines() if l.startswith("allow_remote_control")]
+        self.assertEqual(settings, [["allow_remote_control", "no"]])
+
+    def test_every_launch_of_a_kitten_at_driver_is_granted_remote_control(self) -> None:
+        for name in ("kitty.conf", "workspaces/startup.session"):
+            lines = self._launch_lines(name)
+            self.assertTrue(lines, f"{name}: found no launch of a `kitten @` driver")
+            for line in lines:
+                with self.subTest(file=name, line=line[:60]):
+                    words = line.split()
+                    self.assertIn("launch", words)
+                    # kitty's launch stops reading options at the first word that is not one;
+                    # a flag after the program name would be passed to the program instead.
+                    options = []
+                    for word in words[words.index("launch") + 1:]:
+                        if not word.startswith("--"):
+                            break
+                        options.append(word)
+                    self.assertIn("--allow-remote-control", options)
+                    # The program: kitty's own Python on one of our files.
+                    program = words[words.index("launch") + 1 + len(options):]
+                    self.assertEqual(program[:2], ["kitty", "+launch"])
+                    self.assertTrue(program[2].endswith(self.DRIVERS), program[2])
+
+    def test_no_launch_line_names_a_user_s_home_directory(self) -> None:
+        # The same files serve every machine and every user name. kitty expands ~ in the words
+        # of a launch line in kitty.conf. In a session file it expands ~ in --cwd only.
+        for name in ("kitty.conf", "workspaces/startup.session"):
+            lines = self._launch_lines(name)
+            self.assertTrue(lines)
+            for line in lines:
+                with self.subTest(file=name, line=line[:60]):
+                    self.assertNotRegex(line, r"/Users/|/home/")
+                    words = line.split()
+                    file = next(w for w in words if w.endswith(self.DRIVERS))
+                    if name == "kitty.conf":
+                        self.assertTrue(file.startswith("~/.config/kitty/"), file)
+                    else:
+                        self.assertIn("--cwd=~/.config/kitty", words[:words.index("kitty")])
+                        self.assertNotIn("/", file)
+
+
+class KeymapConfigTests(unittest.TestCase):
+    """The `ws_*` action aliases in kitty.conf and the keys mapped to them."""
+
+    def setUp(self) -> None:
+        lines = [l.split() for l in (CONFIG_DIR / "kitty.conf").read_text().splitlines()]
+        self.aliases = {w[1]: w[2:] for w in lines if len(w) > 2 and w[0] == "action_alias"}
+        self.ws_keys = {w[1]: w[2] for w in lines if len(w) == 3 and w[0] == "map" and w[2].startswith("ws_")}
+
+    def test_kill_and_menu_have_keys(self) -> None:
+        self.assertEqual(
+            self.ws_keys, {"ctrl+s>w>k": "ws_kill_workspace", "ctrl+s>w>m": "ws_menu", "ctrl+s>w>h": "ws_hosts"}
+        )
+
+    def test_every_mapped_alias_is_defined(self) -> None:
+        for key, alias in self.ws_keys.items():
+            with self.subTest(key=key):
+                self.assertIn(alias, self.aliases)
+
+    def test_picker_aliases_name_commands_the_picker_has(self) -> None:
+        from workspaces import menu
+
+        commands = {a: w[w.index("--command") + 1] for a, w in self.aliases.items() if "--command" in w}
+        self.assertEqual(commands["ws_kill_workspace"], "kill_workspace")
+        for alias, command in commands.items():
+            with self.subTest(alias=alias):
+                self.assertIn(command, menu.COMMANDS)
+        self.assertNotIn("--command", self.aliases["ws_menu"])  # no command: the picker shows its base menu
+
+
+class DamagedOpenListTests(_StoreTest):
+    """`_open.json` only feeds startup restore. A damaged copy must not break opening or killing."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        with open(os.path.join(self._tmp.name, storage.OPEN_FILE), "w") as f:
+            f.write("{ truncated")
+
+    def test_kill_workspace_still_ends_sessions_and_closes_windows(self) -> None:
+        ws = ops.new_workspace("gone")
+        a = ops.add_window(ws, "a", None)
+        storage.save(ws)
+        state = [{"id": 1, "tabs": [{"id": 2, "windows": [
+            {"id": 5, "user_vars": {"kitty_workspace": ws.id, "kitty_window": a.id}}]}]}]
+        fake = FakeKitty(state)
+        with mock.patch.object(kr, "_run", side_effect=fake), mock.patch.object(actions.subprocess, "run") as zmx:
+            self.assertEqual(actions.kill_workspace(ws.id, anchor=None), 1)
+        self.assertEqual(zmx.call_args[0][0][1:], ["kill", a.id])
+        self.assertIn(["close-window", "--match", "id:5"], fake.calls)
+        self.assertIsNone(storage.load(ws.id))
+
+    def test_open_workspace_completes_and_rewrites_the_list(self) -> None:
+        ws = ops.new_workspace("api")
+        ops.add_window(ws, "a", None)
+        storage.save(ws)
+        with mock.patch.object(kr, "_run", side_effect=FakeKitty([])):
+            self.assertEqual(kr.open_workspace(ws, anchor=None, new_os_window=True), "opened")
+        self.assertEqual(storage.load_open_ids(), [ws.id])
+
+
+class WindowProgramTests(_StoreTest):
+    """The files kitty runs in a window with `kitty +launch <file>`: the picker and startup restore."""
+
+    def test_restore_reports_a_damaged_workspace_and_restores_the_rest(self) -> None:
+        good = ops.new_workspace("good")
+        ops.add_window(good, "w", None)
+        storage.save(good)
+        with open(os.path.join(self._tmp.name, "ws-deadbeef.json"), "w") as f:
+            f.write("{ truncated")
+        storage.add_open_id("ws-deadbeef")  # the damaged one comes first
+        storage.add_open_id(good.id)
+        fake = FakeKitty([])
+        with mock.patch.object(kr, "_run", side_effect=fake), mock.patch("builtins.input", return_value=""), \
+                mock.patch("builtins.print") as out:
+            load_kitten("restore_on_launch.py")["main"]([])
+        self.assertEqual([c[1] for c in fake.calls if c[0] == "launch"], ["--type=os-window"])
+        printed = " ".join(str(c[0][0]) for c in out.call_args_list if c[0])
+        self.assertIn("ws-deadbeef.json", printed)
+
+    def test_picker_reads_its_arguments_when_run_as_a_program(self) -> None:
+        # `kitty +launch file args...` runs the file as __main__ with sys.argv = [file, args...].
+        path = str(CONFIG_DIR / "workspace_picker.py")
+        asked: list[str] = []
+
+        def answer(prompt: str = "") -> str:
+            asked.append(prompt)
+            return ""
+
+        with mock.patch.object(sys, "argv", [path, "--command", "rename_tab", "--anchor", "5"]), \
+                mock.patch.object(sys, "path", list(sys.path)), mock.patch("builtins.input", side_effect=answer):
+            runpy.run_path(path, run_name="__main__")
+        self.assertEqual(asked, ["Tab name: "])  # the named command ran, and a blank name changes nothing
+
+
 class RenameTabTests(_StoreTest):
     def test_rename_tab_saves_label_and_sets_kitty_title(self) -> None:
         ws = ops.new_workspace("api")
@@ -916,7 +1368,7 @@ class RenameTabTests(_StoreTest):
         with mock.patch.object(kr, "_run", side_effect=fake):
             self.assertEqual(actions.rename_tab(5, "backend"), "backend")
         self.assertEqual(storage.load(ws.id).tabs[0].label, "backend")
-        self.assertIn(["set-tab-title", "--match", "id:5", "backend"], fake.calls)
+        self.assertIn(["set-tab-title", "--match", "window_id:5", "backend"], fake.calls)
 
     def test_rename_tab_refuses_a_window_outside_a_workspace(self) -> None:
         with mock.patch.object(kr, "_run", side_effect=FakeKitty([{"id": 1, "tabs": [{"id": 2, "windows": [{"id": 9, "user_vars": {}}]}]}])):
@@ -932,16 +1384,23 @@ class ScriptedUI:
         self.asks = list(asks)
         self.confirms = list(confirms)
         self.said: list[str] = []
+        self.asked: list[str] = []  # the questions put with ask and confirm
         self.prompts: list[str] = []
+        self.items: list[list[str]] = []  # what each list showed
+        self.headers: list[str | None] = []  # the notice above each list
 
-    def choose(self, items, prompt, expect=()):
+    def choose(self, items, prompt, expect=(), header=None):
         self.prompts.append(prompt)
+        self.items.append(list(items))
+        self.headers.append(header)
         return self.picks.pop(0)
 
     def ask(self, prompt):
+        self.asked.append(prompt)
         return self.asks.pop(0)
 
     def confirm(self, prompt):
+        self.asked.append(prompt)
         return self.confirms.pop(0)
 
     def say(self, message):
@@ -988,6 +1447,81 @@ class MenuTests(_StoreTest):
             menu.run("new_workspace", self._ctx(), ui.as_ui())
         self.assertTrue(storage.list_all()[0].label.startswith("workspace "))
 
+    def _damage(self, name: str = "ws-deadbeef.json") -> None:
+        with open(os.path.join(self._tmp.name, name), "w") as f:
+            f.write("{ truncated")
+
+    def test_one_damaged_file_does_not_disable_the_picker(self) -> None:
+        from workspaces import menu
+
+        a = ops.new_workspace("alpha")
+        storage.save(a)
+        self._damage()
+        ui = ScriptedUI(picks=[(None, 1)])  # index 0 is New workspace
+        with mock.patch.object(menu.kr, "open_workspace", return_value="opened") as opn:
+            self.assertTrue(menu.run("select", self._ctx(), ui.as_ui()))
+        self.assertEqual(opn.call_args[0][0].id, a.id)
+        self.assertEqual(len(ui.items[0]), 2)  # New workspace + alpha; the damaged file is not an entry
+        self.assertTrue(ui.headers[0].startswith("skipped ws-deadbeef.json: "))
+
+        kill_ui = ScriptedUI(picks=[(None, 0)], confirms=[False])
+        self.assertTrue(menu.run("kill_workspace", self._ctx(), kill_ui.as_ui()))
+        self.assertTrue(kill_ui.headers[0].startswith("skipped ws-deadbeef.json: "))
+
+    def test_detached_list_names_a_damaged_file(self) -> None:
+        from workspaces import menu
+
+        ws = ops.new_workspace("alpha")
+        ops.add_window(ws, "w", None)
+        storage.save(ws)
+        self._damage()
+        ui = ScriptedUI(picks=[None])
+        with mock.patch.object(menu.kr, "ls", return_value=[]):
+            self.assertTrue(menu.run("detached", self._ctx(), ui.as_ui()))
+        self.assertEqual(len(ui.items[0]), 1)
+        self.assertTrue(ui.headers[0].startswith("skipped ws-deadbeef.json: "))
+
+        storage.delete(ws.id)  # nothing readable is left: a failure, so the message stays on screen
+        ui = ScriptedUI()
+        with mock.patch.object(menu.kr, "ls", return_value=[]):
+            self.assertFalse(menu.run("detached", self._ctx(), ui.as_ui()))
+        self.assertIn("skipped ws-deadbeef.json: ", ui.said[0])
+
+    def test_no_notice_when_every_file_is_readable(self) -> None:
+        from workspaces import menu
+
+        storage.save(ops.new_workspace("alpha"))
+        ui = ScriptedUI(picks=[None])
+        menu.run("select", self._ctx(), ui.as_ui())
+        self.assertEqual(ui.headers, [None])
+
+    def test_only_damaged_files_is_a_failure_that_names_them(self) -> None:
+        from workspaces import menu
+
+        self._damage()
+        ui = ScriptedUI()
+        # False keeps the picker's tab open ("Press Enter to close"); True would close it unread.
+        self.assertFalse(menu.run("kill_workspace", self._ctx(), ui.as_ui()))
+        self.assertEqual(len(ui.said), 1)
+        self.assertIn("no readable workspaces", ui.said[0])
+        self.assertIn("skipped ws-deadbeef.json: ", ui.said[0])
+
+    def test_an_empty_store_is_not_a_failure(self) -> None:
+        from workspaces import menu
+
+        ui = ScriptedUI()
+        self.assertTrue(menu.run("kill_workspace", self._ctx(), ui.as_ui()))
+        self.assertEqual(ui.said, ["No workspaces yet."])
+
+    def test_new_workspace_still_works_beside_a_damaged_file(self) -> None:
+        from workspaces import menu
+
+        self._damage()
+        ui = ScriptedUI(asks=[""])
+        with mock.patch.object(menu.kr, "open_workspace", return_value="opened"):
+            self.assertTrue(menu.run("new_workspace", self._ctx(), ui.as_ui()))
+        self.assertEqual([w.label for w in storage.list_all()], ["workspace 1"])
+
     def test_kill_workspace_only_when_confirmed(self) -> None:
         from workspaces import menu
 
@@ -997,7 +1531,7 @@ class MenuTests(_StoreTest):
             menu.run("kill_workspace", self._ctx(), ScriptedUI(picks=[(None, 0)], confirms=[False]).as_ui())
             kill.assert_not_called()
             menu.run("kill_workspace", self._ctx(), ScriptedUI(picks=[(None, 0)], confirms=[True]).as_ui())
-            kill.assert_called_once_with(ws.id, 5)
+            kill.assert_called_once_with(ws.id, 5, hosts.LOCAL)
 
     def test_detached_enter_reattaches_an_open_workspaces_window(self) -> None:
         from workspaces import menu
@@ -1008,7 +1542,7 @@ class MenuTests(_StoreTest):
                 mock.patch.object(menu.kr, "ls", return_value=[]), \
                 mock.patch.object(menu.kr, "reattach_window") as re_:
             menu.run("detached", self._ctx(), ui.as_ui())
-        re_.assert_called_once_with("ws-00000001", "win-00000001")
+        re_.assert_called_once_with("ws-00000001", "win-00000001", hosts.LOCAL)
 
     def test_detached_enter_on_a_closed_workspace_explains_instead(self) -> None:
         from workspaces import menu
@@ -1034,7 +1568,10 @@ class MenuTests(_StoreTest):
                 mock.patch.object(menu.kr, "ls", return_value=[]), \
                 mock.patch.object(menu.actions, "prune_window") as prune:
             menu.run("detached", self._ctx(), ui.as_ui())
-        self.assertEqual([c[0] for c in prune.call_args_list], [("ws-00000001", "win-00000001"), ("ws-00000001", "win-00000002")])
+        self.assertEqual(
+            [c[0] for c in prune.call_args_list],
+            [("ws-00000001", "win-00000001", hosts.LOCAL), ("ws-00000001", "win-00000002", hosts.LOCAL)],
+        )
 
     def test_base_menu_runs_the_chosen_command(self) -> None:
         from workspaces import menu
@@ -1057,6 +1594,3351 @@ class MenuTests(_StoreTest):
         ui = ScriptedUI()
         self.assertFalse(menu.run("nope", self._ctx(), ui.as_ui()))
         self.assertTrue(any("Unknown command" in m for m in ui.said))
+
+
+# ---- the host layer (hosts.py) ---------------------------------------------------------------
+
+import fnmatch  # noqa: E402
+
+from workspaces import hosts  # noqa: E402
+
+
+REPO_CONFIG_FILE = hosts.CONFIG_FILE  # the user's own settings; the tests below never read them
+
+
+def setUpModule() -> None:
+    """Give every test a config.json of its own that names a stand-in for zmx.
+
+    The user's config.json may name the real zmx, and PATH may hold none at all. No test
+    runs zmx; the stand-in only has to be a program, so that its path can be looked up.
+    """
+    made = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(made.cleanup)
+    stand_in = pathlib.Path(made.name) / "zmx"
+    stand_in.write_text("#!/bin/sh\nexit 0\n")
+    stand_in.chmod(0o755)
+    config = pathlib.Path(made.name) / "config.json"
+    config.write_text(json.dumps({"zmxPath": {"default": str(stand_in)}}))
+    patched = mock.patch.object(hosts, "CONFIG_FILE", config)
+    patched.start()
+    unittest.addModuleCleanup(patched.stop)
+
+
+class MemoryHost:
+    """A Host that keeps its files in a dict: stands in for a machine that is not this one."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, str] = {}
+
+    def names(self, pattern: str) -> list[str]:
+        return sorted(n for n in self.files if fnmatch.fnmatchcase(n, pattern))
+
+    def read_many(self, pattern: str) -> list[tuple[str, str]]:
+        return [(n, self.files[n]) for n in self.names(pattern)]
+
+    def read(self, name: str) -> str:
+        if name not in self.files:
+            raise FileNotFoundError(name)
+        return self.files[name]
+
+    def write(self, name: str, text: str) -> None:
+        self.files[name] = text
+
+    def delete(self, name: str) -> bool:
+        return self.files.pop(name, None) is not None
+
+    def zmx_argv(self, *args: str) -> list[str]:
+        return ["ssh", "build", "zmx", *args]
+
+    def exclusive(self):
+        import contextlib
+
+        return contextlib.nullcontext()
+
+
+class LocalHostTests(_StoreTest):
+    """hosts.LOCAL: the store directory on the machine kitty runs on."""
+
+    def test_names_match_the_pattern_and_come_back_sorted(self) -> None:
+        for name in ("ws-b.json", "_open.json", "ws-a.json", "ws-c.json.tmp", "notes.txt"):
+            hosts.LOCAL.write(name, "x")
+        self.assertEqual(hosts.LOCAL.names("ws-*.json"), ["ws-a.json", "ws-b.json"])
+        unsorted = [pathlib.Path(self._tmp.name) / n for n in ("ws-b.json", "ws-a.json")]
+        with mock.patch.object(hosts.Path, "glob", return_value=iter(unsorted)):
+            self.assertEqual(hosts.LOCAL.names("ws-*.json"), ["ws-a.json", "ws-b.json"])
+
+    def test_names_are_empty_when_the_directory_does_not_exist(self) -> None:
+        missing = os.path.join(self._tmp.name, "nope")
+        with mock.patch.dict(os.environ, {"KITTY_WORKSPACES_DIR": missing}):
+            self.assertEqual(hosts.LOCAL.names("ws-*.json"), [])
+        self.assertFalse(os.path.exists(missing))  # listing creates nothing
+
+    def test_a_missing_directory_is_not_even_listed(self) -> None:
+        # What Path.glob does with a missing directory differs between Python versions.
+        missing = os.path.join(self._tmp.name, "nope")
+        with mock.patch.dict(os.environ, {"KITTY_WORKSPACES_DIR": missing}), \
+                mock.patch.object(hosts.Path, "glob", side_effect=FileNotFoundError(missing)):
+            self.assertEqual(hosts.LOCAL.names("ws-*.json"), [])
+
+    def test_read_of_a_missing_file_is_file_not_found(self) -> None:
+        with self.assertRaises(FileNotFoundError):
+            hosts.LOCAL.read("ws-00000001.json")
+
+    def test_write_creates_the_directory_and_leaves_only_the_file(self) -> None:
+        d = os.path.join(self._tmp.name, "new", "store")
+        with mock.patch.dict(os.environ, {"KITTY_WORKSPACES_DIR": d}):
+            hosts.LOCAL.write("a.json", "text\n")
+            self.assertEqual(hosts.LOCAL.read("a.json"), "text\n")
+        self.assertEqual(os.listdir(d), ["a.json"])
+
+    def test_a_failed_write_keeps_the_old_text(self) -> None:
+        hosts.LOCAL.write("a.json", "old")
+        with mock.patch.object(hosts.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                hosts.LOCAL.write("a.json", "new")
+        self.assertEqual(hosts.LOCAL.read("a.json"), "old")
+
+    def test_delete_says_whether_the_file_was_there(self) -> None:
+        hosts.LOCAL.write("a.json", "x")
+        self.assertTrue(hosts.LOCAL.delete("a.json"))
+        self.assertFalse(hosts.LOCAL.delete("a.json"))
+        self.assertEqual(os.listdir(self._tmp.name), [])
+
+    def test_the_store_directory_is_read_from_the_environment_on_every_call(self) -> None:
+        hosts.LOCAL.write("a.json", "x")
+        with mock.patch.dict(os.environ, {"KITTY_WORKSPACES_DIR": os.path.join(self._tmp.name, "other")}):
+            self.assertEqual(hosts.LOCAL.names("*.json"), [])
+        self.assertEqual(hosts.LOCAL.names("*.json"), ["a.json"])
+
+    def test_without_a_config_file_zmx_comes_from_path_and_from_nowhere_else(self) -> None:
+        with mock.patch.object(hosts, "CONFIG_FILE", pathlib.Path(self._tmp.name) / "absent.json"):
+            with mock.patch.object(hosts.shutil, "which", return_value="/somewhere/zmx") as which:
+                self.assertEqual(hosts.LOCAL.zmx_argv("attach", "win-11111111"), ["/somewhere/zmx", "attach", "win-11111111"])
+            self.assertEqual(which.call_args_list, [mock.call("zmx")])
+            with mock.patch.object(hosts.shutil, "which", return_value=None):
+                with self.assertRaises(hosts.HostError) as raised:
+                    hosts.LOCAL.zmx_argv("list")
+        self.assertIn("zmx is not on PATH", str(raised.exception))
+        self.assertIn("absent.json", str(raised.exception))  # where to name it instead
+
+
+class ZmxSettingTests(_StoreTest):
+    """config.json: which zmx program this machine runs."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.dir = pathlib.Path(self._tmp.name)
+        self.config = self.dir / "config.json"
+        patched = mock.patch.object(hosts, "CONFIG_FILE", self.config)
+        patched.start()
+        self.addCleanup(patched.stop)
+        machine = mock.patch.object(hosts.socket, "gethostname", return_value="build.example.com")
+        machine.start()
+        self.addCleanup(machine.stop)
+
+    def program(self, name: str) -> str:
+        path = self.dir / name
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def write(self, config: object) -> None:
+        self.config.write_text(config if isinstance(config, str) else json.dumps(config))
+
+    def zmx(self) -> str:
+        return hosts.LOCAL.zmx_argv("list")[0]
+
+    def test_the_file_is_beside_the_code(self) -> None:
+        self.assertEqual(REPO_CONFIG_FILE, CONFIG_DIR / "workspaces" / "config.json")
+
+    def test_the_entry_for_this_machine_wins_over_the_default(self) -> None:
+        mine, default, other = self.program("mine"), self.program("default"), self.program("other")
+        self.write({"zmxPath": {"default": default, "hosts": {"build.example.com": mine, "elsewhere.example.com": other}}})
+        self.assertEqual(hosts.LOCAL.zmx_argv("attach", "win-11111111"), [mine, "attach", "win-11111111"])
+
+    def test_a_machine_that_is_not_listed_gets_the_default(self) -> None:
+        default, other = self.program("default"), self.program("other")
+        self.write({"zmxPath": {"default": default, "hosts": {"elsewhere.example.com": other}}})
+        self.assertEqual(self.zmx(), default)
+        self.write({"zmxPath": {"default": default}})
+        self.assertEqual(self.zmx(), default)
+
+    def test_with_nothing_for_this_machine_zmx_comes_from_path(self) -> None:
+        other = self.program("other")
+        for config in ({}, {"zmxPath": {}}, {"zmxPath": {"hosts": {}}}, {"zmxPath": {"hosts": {"elsewhere.example.com": other}}}):
+            with self.subTest(config=config):
+                self.write(config)
+                with mock.patch.object(hosts.shutil, "which", return_value="/on/path/zmx") as which:
+                    self.assertEqual(self.zmx(), "/on/path/zmx")
+                self.assertEqual(which.call_args_list, [mock.call("zmx")])
+
+    def test_a_configured_zmx_is_used_even_when_another_is_on_path(self) -> None:
+        mine = self.program("mine")
+        self.program("zmx")
+        self.write({"zmxPath": {"default": mine}})
+        with mock.patch.dict(os.environ, {"PATH": str(self.dir)}):
+            self.assertEqual(self.zmx(), mine)
+
+    def test_a_path_may_start_with_a_tilde_and_a_bare_name_is_looked_up_on_path(self) -> None:
+        self.program("zmx-here")
+        with mock.patch.dict(os.environ, {"HOME": str(self.dir), "PATH": str(self.dir)}):
+            self.write({"zmxPath": {"default": "~/zmx-here"}})
+            self.assertEqual(self.zmx(), str(self.dir / "zmx-here"))
+            self.write({"zmxPath": {"default": "zmx-here"}})
+            self.assertEqual(self.zmx(), str(self.dir / "zmx-here"))
+
+    def test_a_configured_zmx_that_is_not_a_program_is_an_error_and_path_is_not_tried(self) -> None:
+        self.program("zmx")
+        not_executable = self.dir / "plain-file"
+        not_executable.write_text("x")
+        for path in (str(self.dir / "absent"), str(not_executable), str(self.dir)):
+            with self.subTest(path=path):
+                self.write({"zmxPath": {"hosts": {"build.example.com": path}}})
+                with mock.patch.dict(os.environ, {"PATH": str(self.dir)}):
+                    with self.assertRaises(hosts.HostError) as raised:
+                        self.zmx()
+                self.assertIn(str(self.config), str(raised.exception))
+                self.assertIn(path, str(raised.exception))
+
+    def test_a_file_not_in_the_expected_form_is_an_error_that_names_it(self) -> None:
+        damaged = (
+            "{ truncated", "[]", '"zmx"', '{"zmxpath": {}}', '{"zmxPath": "/bin/zmx"}', '{"zmxPath": {"path": "/bin/zmx"}}',
+            '{"zmxPath": {"default": 7}}', '{"zmxPath": {"default": ""}}', '{"zmxPath": {"default": null}}',
+            '{"zmxPath": {"hosts": ["/bin/zmx"]}}', '{"zmxPath": {"hosts": {"elsewhere.example.com": 7}}}',
+            '{"zmxPath": {"default": "/bin/true"}, "fzfPath": "/bin/fzf"}',
+            '{"zmxPath": null}', '{"zmxPath": {"hosts": null}}', '{"zmxPath": {"default": false}}',
+        )
+        self.program("zmx")
+        for text in damaged:
+            with self.subTest(text=text):
+                self.write(text)
+                with mock.patch.dict(os.environ, {"PATH": str(self.dir)}):  # a zmx on PATH is no way out
+                    with self.assertRaises(hosts.HostError) as raised:
+                        self.zmx()
+                self.assertTrue(str(raised.exception).startswith(f"{self.config}: "), str(raised.exception))
+
+    def test_a_file_that_cannot_be_read_is_an_error_that_names_it(self) -> None:
+        self.config.mkdir()
+        with self.assertRaises(hosts.HostError) as raised:
+            self.zmx()
+        self.assertTrue(str(raised.exception).startswith(f"{self.config}: IsADirectoryError"))
+
+    def test_a_file_that_is_not_utf_8_is_an_error_that_names_it(self) -> None:
+        self.config.write_bytes(b'{"zmxPath": {"default": "\xff"}}')
+        with self.assertRaises(hosts.HostError) as raised:
+            self.zmx()
+        self.assertTrue(str(raised.exception).startswith(f"{self.config}: UnicodeDecodeError"))
+
+    def test_a_relative_path_is_refused_even_when_it_leads_to_a_program_from_here(self) -> None:
+        self.program("zmx-here")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.dir.parent)
+        for path in (f"{self.dir.name}/zmx-here", f"./{self.dir.name}/zmx-here"):
+            with self.subTest(path=path):
+                self.assertTrue(os.access(path, os.X_OK))  # from here it is a program
+                self.write({"zmxPath": {"default": path}})
+                with self.assertRaises(hosts.HostError) as raised:
+                    self.zmx()
+                self.assertIn("full path", str(raised.exception))
+
+    def test_the_file_is_found_beside_the_real_code_when_the_code_is_reached_through_a_link(self) -> None:
+        # A config directory may link to each file of a dotfiles repository on its own.
+        import importlib.util
+
+        link = self.dir / "hosts.py"
+        link.symlink_to(CONFIG_DIR / "workspaces" / "hosts.py")
+        spec = importlib.util.spec_from_file_location("hosts_through_a_link", link)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(module)
+        self.assertEqual(module.CONFIG_FILE, CONFIG_DIR / "workspaces" / "config.json")
+
+    def test_opening_a_workspace_without_zmx_fails_in_the_picker_and_changes_nothing(self) -> None:
+        from workspaces import menu
+
+        self.write({"zmxPath": {"default": str(self.dir / "absent")}})
+        ws = ops.new_workspace("api")
+        ops.add_window(ws, "w", None)
+        storage.save(ws)
+        # The picker (window 8) was started from window 5, an ordinary window in no workspace.
+        fake = FakeKitty([{"id": 1, "tabs": [{"id": 2, "windows": [{"id": 5, "user_vars": {}}, {"id": 8, "user_vars": {}}]}]}])
+        ui = ScriptedUI(picks=[(None, 1)])  # index 1 = the workspace (index 0 is New workspace)
+        with mock.patch.object(kr, "_run", side_effect=fake):
+            self.assertFalse(menu.run("select", menu.Ctx(anchor=5, self_id=8), ui.as_ui()))
+        self.assertIn("is not a program", ui.said[-1])
+        self.assertFalse([c for c in fake.calls if c[0] == "close-window"])  # the window the user came from stays
+        self.assertFalse([c for c in fake.calls if c[0] == "launch"])
+        self.assertEqual(storage.load(ws.id), ws)
+        self.assertEqual(storage.load_open_ids(), [])
+
+    def test_the_file_is_read_again_on_every_use(self) -> None:
+        first, second = self.program("first"), self.program("second")
+        self.write({"zmxPath": {"default": first}})
+        self.assertEqual(self.zmx(), first)
+        self.write({"zmxPath": {"default": second}})
+        self.assertEqual(self.zmx(), second)
+        self.config.unlink()
+        with mock.patch.object(hosts.shutil, "which", return_value="/on/path/zmx"):
+            self.assertEqual(self.zmx(), "/on/path/zmx")
+
+    def test_the_lookup_is_by_the_name_this_machine_gives_itself(self) -> None:
+        mine = self.program("mine")
+        self.write({"zmxPath": {"hosts": {"laptop.local": mine}}})
+        with mock.patch.object(hosts.socket, "gethostname", return_value="laptop.local") as name:
+            self.assertEqual(self.zmx(), mine)
+        name.assert_called_once_with()
+        self.assertEqual(hosts.configured_zmx("laptop.local"), mine)
+        self.assertIsNone(hosts.configured_zmx("LAPTOP.local"))  # names are compared as written
+
+    def test_the_config_file_in_the_repository_is_in_the_expected_form(self) -> None:
+        if not REPO_CONFIG_FILE.exists():
+            self.skipTest("no config.json here")
+        with mock.patch.object(hosts, "CONFIG_FILE", REPO_CONFIG_FILE):
+            hosts.configured_zmx("build.example.com")  # raises if the file is damaged
+
+    def test_a_new_window_without_zmx_fails_with_the_reason_and_stores_nothing(self) -> None:
+        self.write({"zmxPath": {"default": str(self.dir / "absent")}})
+        ws = ops.new_workspace("api")
+        a = ops.add_window(ws, "w", None)
+        storage.save(ws)
+        state = [{"id": 1, "tabs": [{"id": 2, "windows": [
+            {"id": 5, "user_vars": {"kitty_workspace": ws.id, "kitty_window": a.id}}]}]}]
+        boss = FakeBoss(FakeKitty(state), window_ids=(5,))
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+            load_kitten("new_window.py")["handle_result"](["new_window.py", "vsplit"], None, 5, boss)
+        self.assertEqual(len(boss.errors), 1)
+        self.assertIn("is not a program", boss.errors[0][1])
+        self.assertFalse([c for c in boss.fake.calls if c[0] == "launch"])
+        self.assertEqual(storage.load(ws.id), ws)  # the window that could not start was not stored
+
+    def test_killing_a_window_without_zmx_still_closes_it(self) -> None:
+        self.write("{ truncated")
+        ws = ops.new_workspace("api")
+        a = ops.add_window(ws, "w", None)
+        storage.save(ws)
+        state = [{"id": 1, "tabs": [{"id": 2, "windows": [
+            {"id": 5, "user_vars": {"kitty_workspace": ws.id, "kitty_window": a.id}}]}]}]
+        boss = FakeBoss(FakeKitty(state), window_ids=(5,))
+        with mock.patch.object(actions.subprocess, "run") as run:
+            load_kitten("window_kill.py")["handle_result"](["window_kill.py"], None, 5, boss)
+        run.assert_not_called()  # there was no zmx to run
+        self.assertIn(["close-window", "--match", "id:5"], boss.fake.calls)
+        self.assertEqual(boss.errors, [])
+
+
+class StoreOnAnotherHostTests(_StoreTest):
+    """storage.py reaches files only through the host it is given."""
+
+    def test_every_store_function_works_on_the_host_it_is_given(self) -> None:
+        host = MemoryHost()
+        ws = ops.new_workspace("api")
+        ops.add_window(ws, "w", "/tmp")
+        storage.save(ws, host)
+        self.assertEqual(sorted(host.files), [f"{ws.id}.json"])
+        self.assertEqual(storage.load(ws.id, host), ws)
+        self.assertEqual(storage.scan(host), ([ws], []))
+        self.assertEqual(storage.list_all(host), [ws])
+        storage.add_open_id(ws.id, host)
+        self.assertEqual(storage.load_open_ids(host), [ws.id])
+        storage.remove_open_id(ws.id, host)
+        self.assertEqual(storage.load_open_ids(host), [])
+        self.assertTrue(storage.delete(ws.id, host))
+        self.assertFalse(storage.delete(ws.id, host))
+        self.assertEqual(sorted(host.files), [storage.OPEN_FILE])
+        self.assertEqual(os.listdir(self._tmp.name), [])  # nothing was written on this machine
+
+    def test_the_local_store_and_another_host_are_separate(self) -> None:
+        host = MemoryHost()
+        there, here = ops.new_workspace("there"), ops.new_workspace("here")
+        storage.save(there, host)
+        storage.save(here)
+        self.assertIsNone(storage.load(there.id))
+        self.assertIsNone(storage.load(here.id, host))
+        self.assertEqual([w.label for w in storage.list_all()], ["here"])
+        self.assertEqual([w.label for w in storage.list_all(host)], ["there"])
+
+    def test_adding_an_open_id_keeps_the_ids_already_on_that_host(self) -> None:
+        host = MemoryHost()
+        storage.add_open_id("ws-00000001", host)
+        storage.add_open_id("ws-00000002")  # the list on this machine
+        storage.add_open_id("ws-00000003", host)
+        self.assertEqual(storage.load_open_ids(host), ["ws-00000001", "ws-00000003"])
+        self.assertEqual(storage.load_open_ids(), ["ws-00000002"])
+
+    def test_a_damaged_file_on_another_host_is_named_the_same_way(self) -> None:
+        host = MemoryHost()
+        host.files["ws-00000001.json"] = "{ truncated"
+        workspaces, problems = storage.scan(host)
+        self.assertEqual(workspaces, [])
+        self.assertTrue(problems[0].startswith("ws-00000001.json: JSONDecodeError"))
+        with self.assertRaises(storage.StoreError):
+            storage.load("ws-00000001", host)
+
+
+class StoreFileFormatTests(_StoreTest):
+    def test_files_are_indented_json_ending_in_a_newline(self) -> None:
+        # Another machine, or an older copy of this code, reads these files: the text is part of the contract.
+        storage.save(Workspace(id="ws-00000001", label="api"))
+        storage.add_open_id("ws-00000001")
+        self.assertEqual(
+            hosts.LOCAL.read("ws-00000001.json"),
+            '{\n  "id": "ws-00000001",\n  "label": "api",\n  "tabs": [],\n  "version": 1\n}\n',
+        )
+        self.assertEqual(hosts.LOCAL.read(storage.OPEN_FILE), '[\n  "ws-00000001"\n]\n')
+
+
+class ZmxCommandTests(_StoreTest):
+    def test_attach_and_kill_run_the_hosts_zmx_command(self) -> None:
+        ws = ops.new_workspace("api")
+        a = ops.add_window(ws, "w", None)
+        storage.save(ws)
+        other = ops.new_workspace("other")
+        ops.add_window(other, "w", None)
+        storage.save(other)
+        state = [{"id": 1, "tabs": [{"id": 2, "windows": [
+            {"id": 5, "user_vars": {"kitty_workspace": ws.id, "kitty_window": a.id}}]}]}]
+        fake = FakeKitty(state)
+        with mock.patch.object(hosts.Local, "zmx_argv", lambda self, *args: ["/somewhere/zmx", *args]), \
+                mock.patch.object(kr, "_run", side_effect=fake), mock.patch.object(actions.subprocess, "run") as run:
+            actions.new_window(5, where="tab")  # the launch in actions.py
+            kr.open_workspace(other, anchor=None, new_os_window=True)  # the launch in kitty_remote.py
+            actions.kill_window(5)
+        launches = [c for c in fake.calls if c[0] == "launch"]
+        self.assertEqual(len(launches), 2)
+        for c in launches:
+            self.assertEqual(c[c.index("/somewhere/zmx") + 1], "attach")
+        self.assertEqual(run.call_args[0][0], ["/somewhere/zmx", "kill", a.id])
+
+
+# ---- another machine over ssh (hosts.Ssh), the saved hosts, and the menu's host list ---------
+
+import shutil  # noqa: E402
+
+# A stand-in for the ssh program, enough of it for hosts.Ssh. The shared connection is a plain
+# file at ControlPath. A command that would make the real ssh log in is written to the log as
+# LOGIN. The remote command is run the way sshd runs it: the words joined with spaces and
+# handed to the login shell, here with a clean environment and a home directory of its own.
+FAKE_SSH = r'''
+import os, subprocess, sys
+args, opts, control, i = sys.argv[1:], {}, None, 0
+while args[i] != "--":
+    if args[i] in ("-t", "-n"):  # a terminal on the other machine, or nothing to read: nothing to do here
+        i += 1
+        continue
+    if args[i] == "-G":  # print the settings ssh would use; nothing is contacted and nothing is logged
+        sys.stdout.write(os.environ.get("FAKE_SSH_SETTINGS", "user someone\nserveraliveinterval 0\nserveralivecountmax 3\n"))
+        sys.exit(int(os.environ.get("FAKE_SSH_SETTINGS_STATUS", "0")))
+    if args[i] == "-o":
+        key, _, value = args[i + 1].partition("=")
+        opts[key] = value
+    elif args[i] == "-O":
+        control = args[i + 1]
+    else:
+        sys.exit("fake ssh: unexpected argument " + args[i])
+    i += 2
+address, words, sock = args[i + 1], args[i + 2:], opts["ControlPath"]
+up = os.path.exists(sock)
+if control == "check":
+    sys.exit(0 if up else 255)
+if control == "exit":
+    if up:
+        os.remove(sock)
+    sys.exit(0 if up else 255)
+silent = os.environ.get("FAKE_SSH_SILENT")  # while this file is there, an open connection does not answer
+if up and silent and os.path.exists(silent):
+    import time
+    time.sleep(3)  # longer than the tests wait for an answer; short, so that a test that does wait fails soon
+    sys.exit(255)
+with open(os.environ["FAKE_SSH_LOG"], "a") as log:
+    if not up:
+        if opts.get("ProxyCommand") == "false":
+            sys.exit(255)  # no shared connection and no way to the network
+        try:
+            tty = os.open("/dev/tty", os.O_RDWR)
+            job = ("own-group" if os.getpgrp() == os.getpid() else "shared-group") + \
+                ("-foreground" if os.tcgetpgrp(tty) == os.getpgrp() else "-background")
+        except OSError:
+            job = "no-terminal"
+        log.write("LOGIN " + address + " " + job + "\n")
+        if os.environ.get("FAKE_SSH_ASK"):  # ask on the terminal, as the real ssh asks for a passphrase
+            with open("/dev/tty", "r+b", buffering=0) as terminal:
+                terminal.write(b"question: ")
+                log.write("ANSWER " + repr(terminal.readline()) + "\n")
+        if os.environ.get("FAKE_SSH_LINGER"):  # stay until something has been typed, and leave it unread
+            import select
+            with open("/dev/tty", "r+b", buffering=0) as terminal:
+                terminal.write(b"logging in ")
+                select.select([terminal], [], [], 10)
+        if os.environ.get("FAKE_SSH_REFUSE"):
+            sys.exit(255)
+        if opts.get("ControlMaster") == "auto":
+            open(sock, "w").close()  # like the real ssh, it does not create the directory
+            if silent and os.path.exists(silent):
+                os.remove(silent)  # a new connection answers
+    log.write("RUN " + address + "\n")
+env = {"PATH": os.environ.get("FAKE_SSH_REMOTE_PATH") or "/usr/bin:/bin", "HOME": os.environ["FAKE_SSH_REMOTE_HOME"]}
+if os.environ.get("FAKE_SSH_REMOTE_STORE"):
+    env["KITTY_WORKSPACES_DIR"] = os.environ["FAKE_SSH_REMOTE_STORE"]
+sys.stdout.write(os.environ.get("FAKE_SSH_BANNER", ""))
+sys.stdout.flush()
+# As sshd does: the login shell starts in the home directory and reads this program's standard input.
+sys.exit(subprocess.run([os.environ["FAKE_SSH_SHELL"], "-c", " ".join(words)], env=env, cwd=env["HOME"]).returncode)
+'''
+
+
+class _SshTest(_StoreTest):
+    """hosts.Ssh against the stand-in ssh. $HOME is a temp dir, so the real ~/.ssh is never used."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._base = tempfile.TemporaryDirectory()
+        base = pathlib.Path(self._base.name)
+        self.remote_store = base / "remote_store"
+        self.remote_store.mkdir()
+        (base / "remote_home").mkdir()
+        (base / "home").mkdir()
+        self.log = base / "ssh.log"
+        self.log.touch()
+        fake = base / "ssh"
+        fake.write_text(f"#!{sys.executable}\n{FAKE_SSH}")
+        fake.chmod(0o755)
+        self.fake = fake
+        self._ssh_env = mock.patch.dict(os.environ, {
+            "HOME": str(base / "home"),
+            "FAKE_SSH_LOG": str(self.log),
+            "FAKE_SSH_SHELL": shutil.which("sh"),
+            "FAKE_SSH_REMOTE_HOME": str(base / "remote_home"),
+            "FAKE_SSH_REMOTE_STORE": str(self.remote_store),
+        })
+        self._ssh_env.start()
+        self._ssh_bin = mock.patch.object(hosts, "ssh_bin", return_value=str(fake))
+        self._ssh_bin.start()
+        self.host = hosts.Ssh("build.example")
+
+    def tearDown(self) -> None:
+        self._ssh_bin.stop()
+        self._ssh_env.stop()
+        self._base.cleanup()
+        super().tearDown()
+
+    def logged(self, word: str) -> int:
+        return sum(1 for line in self.log.read_text().splitlines() if line.split()[0] == word)
+
+    def use_config(self, config: dict) -> pathlib.Path:
+        """Make `config` the config.json for the rest of the test. Returns the file."""
+        path = pathlib.Path(self._base.name) / "config.json"
+        path.write_text(json.dumps(config))
+        patched = mock.patch.object(hosts, "CONFIG_FILE", path)
+        patched.start()
+        self.addCleanup(patched.stop)
+        return path
+
+    def remote_program(self, relative: str, body: str = "") -> pathlib.Path:
+        """An executable file under the home directory of the 'other machine'."""
+        path = pathlib.Path(os.environ["FAKE_SSH_REMOTE_HOME"]) / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(0o755)
+        return path
+
+    def remote_workspace(self, label: str) -> Workspace:
+        """Store a workspace on the 'remote' machine, in the text the store writes."""
+        ws = ops.new_workspace(label)
+        ops.add_window(ws, "w", "/tmp")
+        memory = MemoryHost()
+        storage.save(ws, memory)
+        for name, text in memory.files.items():
+            (self.remote_store / name).write_text(text)
+        return ws
+
+
+class SshAddressTests(unittest.TestCase):
+    def test_accepts_what_follows_ssh(self) -> None:
+        for address in ("build", "build.example.com", "me@build.example.com", "me@[::1]", "host_1", "10.0.0.7"):
+            with self.subTest(address=address):
+                self.assertEqual(hosts.Ssh(address).address, address)
+
+    def test_rejects_options_spaces_and_shell_syntax(self) -> None:
+        bad = ("", "-oProxyCommand=x", "-v", "a b", "a;b", "a$(b)", "a`b`", "a|b", "a\nb", "build\n", "a'b", 'a"b',
+               "a\\b", "a&b", "a>b", "~x", "a=b", None, 7)
+        for address in bad:
+            with self.subTest(address=address):
+                with self.assertRaises(ValueError):
+                    hosts.Ssh(address)
+
+
+class SshCommandTests(_SshTest):
+    """The command lines hosts.Ssh builds."""
+
+    def test_the_shared_connection_has_one_socket_per_address_under_ssh_dir(self) -> None:
+        path = pathlib.Path(self.host._control_path())
+        self.assertEqual(path.parent, pathlib.Path(os.environ["HOME"]) / ".ssh")
+        self.assertRegex(path.name, r"^kws-[0-9a-f]{16}$")
+        self.assertEqual(self.host._control_path(), hosts.Ssh("build.example")._control_path())
+        self.assertNotEqual(self.host._control_path(), hosts.Ssh("other.example")._control_path())
+        self.assertFalse(path.parent.exists())  # working out the path creates nothing
+
+    def test_an_operation_cannot_log_in_by_itself(self) -> None:
+        done = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        with mock.patch.object(hosts.subprocess, "run", return_value=done) as run:
+            self.host._run("echo hi")
+        argv, kwargs = run.call_args[0][0], run.call_args[1]
+        options = [argv[i + 1] for i, word in enumerate(argv) if word == "-o"]
+        self.assertEqual(
+            sorted(options),
+            sorted([f"ControlPath={self.host._control_path()}", "ControlMaster=no", "BatchMode=yes", "ProxyCommand=false"]),
+        )
+        # After `--` nothing is read as an option: the address, then the script as ONE word.
+        self.assertEqual(argv[argv.index("--") + 1:], ["build.example", "sh -c 'echo hi'"])
+        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kwargs["timeout"], hosts.SSH_TIMEOUT)
+
+    def test_connect_is_the_login_and_runs_as_a_job_on_the_terminal(self) -> None:
+        with mock.patch.object(hosts, "_run_as_terminal_job") as job, mock.patch.object(hosts.Ssh, "connected", return_value=True):
+            self.assertTrue(self.host.connect())
+        self.assertEqual(job.call_args[1], {})
+        (argv,) = job.call_args[0]
+        options = [argv[i + 1] for i, word in enumerate(argv) if word == "-o"]
+        self.assertEqual(
+            sorted(options),
+            sorted([f"ControlPath={self.host._control_path()}", "ControlMaster=auto", f"ControlPersist={hosts.CONTROL_PERSIST}",
+                    f"ServerAliveInterval={hosts.KEEPALIVE_SECONDS}", f"ServerAliveCountMax={hosts.KEEPALIVE_MISSES}"]),
+        )
+        self.assertEqual(argv[argv.index("--") + 1:], ["build.example", "true"])
+
+    def test_connect_makes_the_directory_the_socket_goes_in(self) -> None:
+        ssh_dir = pathlib.Path(os.environ["HOME"]) / ".ssh"
+        self.assertFalse(ssh_dir.exists())
+        self.assertTrue(self.host.connect())
+        self.assertEqual(ssh_dir.stat().st_mode & 0o777, 0o700)
+        self.host.disconnect()
+        self.assertTrue(self.host.connect())  # and with the directory already there
+
+    def test_with_no_terminal_the_login_runs_with_this_process_s_own_input_and_output(self) -> None:
+        with mock.patch.object(hosts.os, "open", side_effect=OSError("no terminal")), \
+                mock.patch.object(hosts.subprocess, "run") as run:
+            hosts._run_as_terminal_job(["ssh", "somewhere"])
+        self.assertEqual(run.call_args, mock.call(["ssh", "somewhere"]))  # nothing captured: ssh may still ask
+
+    def _connect_in_a_session(self, terminal: str, ssh: str | None = None, typed: bytes = b"", after: bytes = b"") -> str:
+        """Run connect() in a process that leads a session of its own, as the picker does in
+        its tab. Returns how it went and who holds that session's terminal afterwards,
+        followed by "settings-changed" if the terminal's settings are not what they were and
+        by "input-left" if typed keys are still waiting to be read.
+
+        terminal: "foreground" (the process holds a terminal, as in a kitty tab), "background"
+        (another process group holds the terminal) or "none" (the session has no terminal).
+        typed: keys typed on the terminal, once `after` has been printed on it.
+        """
+        import fcntl
+        import pty
+        import select
+        import termios
+        import time
+
+        script = (
+            "import os, select, signal, sys, termios\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from workspaces import hosts\n"
+            "hosts.ssh_bin = lambda: sys.argv[2]\n"
+            "tty = None if sys.argv[3] == 'none' else os.open('/dev/tty', os.O_RDWR)\n"
+            "before = None if tty is None else termios.tcgetattr(tty)\n"
+            "if sys.argv[3] == 'background':\n"
+            "    other = os.fork()\n"
+            "    if other == 0:\n"
+            "        os.setpgid(0, 0); signal.pause()\n"
+            "    os.setpgid(other, other); os.tcsetpgrp(tty, other)\n"
+            "try:\n"
+            "    how = 'connected' if hosts.Ssh('build.example').connect() else 'failed'\n"
+            "except hosts.HostError:\n"
+            "    how = 'host-error'\n"
+            "mine = tty is not None and os.tcgetpgrp(tty) == os.getpgrp()\n"
+            "notes = []\n"
+            "if tty is not None and termios.tcgetattr(tty) != before:\n"
+            "    notes.append('settings-changed')\n"
+            "if tty is not None and select.select([tty], [], [], 0)[0]:\n"
+            "    notes.append('input-left')\n"
+            "print(how, 'no-terminal' if tty is None else 'holds-terminal' if mine else 'terminal-held-by-another', *notes)\n"
+            "if sys.argv[3] == 'background':\n"
+            "    os.kill(other, signal.SIGKILL)\n"
+        )
+        master = slave = None
+        if terminal != "none":
+            master, slave = pty.openpty()
+
+        def lead_a_session() -> None:
+            os.setsid()
+            if slave is not None:
+                fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", script, str(CONFIG_DIR), ssh or str(self.fake), terminal],
+            stdin=subprocess.DEVNULL if slave is None else slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            preexec_fn=lead_a_session, text=True,
+        )
+        try:
+            if typed:
+                shown, deadline = b"", time.monotonic() + 15
+                while after not in shown and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.1)[0]:
+                        shown += os.read(master, 1024)
+                os.write(master, typed)
+            printed, _ = process.communicate(timeout=15)  # a login that hangs fails the test here
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            for fd in (master, slave):  # closing the terminal also ends whatever is left on it
+                if fd is not None:
+                    os.close(fd)
+        return printed.strip()
+
+    def test_the_login_is_a_foreground_job_of_its_own_and_the_terminal_comes_back(self) -> None:
+        # In a group of its own, what ssh leaves running is not hung up when the tab closes.
+        self.assertEqual(self._connect_in_a_session("foreground"), "connected holds-terminal")
+        self.assertEqual(self.log.read_text().splitlines()[0], "LOGIN build.example own-group-foreground")
+
+    def test_a_process_that_does_not_hold_the_terminal_does_not_take_it(self) -> None:
+        self.assertEqual(self._connect_in_a_session("background"), "connected terminal-held-by-another")
+        self.assertEqual(self.log.read_text().splitlines()[0], "LOGIN build.example shared-group-background")
+
+    def test_in_a_session_without_a_terminal_the_login_just_runs(self) -> None:
+        self.assertEqual(self._connect_in_a_session("none"), "connected no-terminal")
+        self.assertEqual(self.log.read_text().splitlines()[0], "LOGIN build.example no-terminal")
+
+    def test_ctrl_z_at_the_login_s_question_does_not_stop_the_login(self) -> None:
+        # Nobody could type `fg` in the picker's tab: a stopped login would hang it for good.
+        # With the suspend keys off, ctrl+z (and ctrl+y, a second suspend key on macOS) are
+        # two more characters of the answer.
+        with mock.patch.dict(os.environ, {"FAKE_SSH_ASK": "1"}):
+            went = self._connect_in_a_session("foreground", typed=b"\x1a\x19answer\n", after=b"question: ")
+        self.assertEqual(went, "connected holds-terminal")  # and the terminal's settings are back
+        self.assertEqual(
+            self.log.read_text().splitlines()[:2],
+            ["LOGIN build.example own-group-foreground", "ANSWER b'\\x1a\\x19answer\\n'"],
+        )
+
+    def test_keys_typed_during_the_login_are_not_left_for_the_picker(self) -> None:
+        # The stand-in ssh says when it is running and stays until the keys are there, unread.
+        with mock.patch.dict(os.environ, {"FAKE_SSH_LINGER": "1"}):
+            went = self._connect_in_a_session("foreground", typed=b"typed during the login\n", after=b"logging in ")
+        self.assertEqual(went, "connected holds-terminal")
+
+    def test_a_socket_directory_that_cannot_be_made_is_a_host_error_that_says_so(self) -> None:
+        (pathlib.Path(os.environ["HOME"]) / ".ssh").write_text("a file where the directory should be")
+        with self.assertRaises(hosts.HostError) as raised:
+            self.host.connect()
+        self.assertTrue(str(raised.exception).startswith("build.example: the login could not be started: "))
+        self.assertIn(".ssh", str(raised.exception))
+        self.assertEqual(self.log.read_text(), "")  # ssh was not run
+
+    def test_an_ssh_that_cannot_be_started_is_a_host_error_and_the_terminal_comes_back(self) -> None:
+        self.assertEqual(self._connect_in_a_session("foreground", ssh="/nonexistent/ssh"), "host-error holds-terminal")
+        self.assertEqual(self._connect_in_a_session("none", ssh="/nonexistent/ssh"), "host-error no-terminal")
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_checking_and_closing_ask_the_local_ssh_only(self) -> None:
+        done = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        with mock.patch.object(hosts.subprocess, "run", return_value=done) as run:
+            self.assertTrue(self.host.connected())
+            self.host.disconnect()
+        for call, request in zip(run.call_args_list, ("check", "exit")):
+            argv = call[0][0]
+            self.assertEqual(argv[argv.index("-O") + 1], request)
+            self.assertEqual(argv[argv.index("--") + 1:], ["build.example"])
+
+    def test_the_read_script_survives_any_login_shell(self) -> None:
+        # It is sent inside single quotes. A quote would end them; fish also reads \\ inside them.
+        self.assertNotIn("'", hosts._READ_SCRIPT)
+        self.assertNotIn("\\\\", hosts._READ_SCRIPT)
+        self.assertIn("-$HOME/.local/share/kitty-workspaces}", hosts._READ_SCRIPT.format(
+            token="t", pattern="p", store=hosts.DEFAULT_STORE_DIR.replace("~", "$HOME", 1)))
+
+    def test_a_pattern_or_name_a_shell_could_run_is_refused(self) -> None:
+        self.host.connect()
+        for bad in ("ws-*.json; rm -rf x", "$(id)", "a b", "../x", "a/b", "x\n"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.host.read_many(bad)
+                with self.assertRaises(ValueError):
+                    self.host.read(bad)
+        self.assertEqual(self.logged("RUN"), 1)
+
+
+class SshReadTests(_SshTest):
+    """Reading store files from another machine, through the stand-in ssh and a real shell."""
+
+    def test_without_a_connection_it_fails_at_once_and_never_logs_in(self) -> None:
+        self.remote_workspace("api")
+        self.assertFalse(self.host.connected())
+        for read in (lambda: self.host.read_many("ws-*.json"), lambda: self.host.read("ws-00000001.json"),
+                     lambda: storage.scan(self.host), lambda: storage.load("ws-00000001", self.host),
+                     lambda: storage.load_open_ids(self.host)):
+            with self.assertRaises(hosts.HostError) as raised:
+                read()
+            self.assertEqual(str(raised.exception), "build.example: not connected")
+        self.assertEqual(self.log.read_text(), "")  # no login, and nothing ran
+
+    def test_connect_logs_in_once_and_the_connection_is_reused(self) -> None:
+        self.assertTrue(self.host.connect())
+        self.assertTrue(self.host.connected())
+        self.host.read_many("ws-*.json")
+        self.host.read_many("ws-*.json")
+        self.assertEqual(self.logged("LOGIN"), 1)
+        self.host.disconnect()
+        self.assertFalse(self.host.connected())
+        with self.assertRaises(hosts.HostError):
+            self.host.read_many("ws-*.json")
+        self.assertEqual(self.logged("LOGIN"), 1)
+
+    def test_a_refused_login_leaves_no_connection(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_SSH_REFUSE": "1"}):
+            self.assertFalse(self.host.connect())
+        self.assertFalse(self.host.connected())
+
+    def test_files_come_back_exactly_under_every_login_shell(self) -> None:
+        texts = {
+            "ws-00000001.json": '{"label": "caf\u00e9 \u2603"}\n',
+            "ws-00000002.json": "no newline at the end",
+            "ws-00000003.json": "",
+            "ws-00000004.json": "line\n\n$HOME `id` $(id) 'q' \"d\" \\n %s\n FILE ws-9.json\n END\n",
+            "_open.json": "[]\n",  # not matched by the pattern
+        }
+        for name, text in texts.items():
+            (self.remote_store / name).write_bytes(text.encode("utf-8"))
+        self.host.connect()
+        expected = [(name, text) for name, text in sorted(texts.items()) if name != "_open.json"]
+        for shell in ("sh", "bash", "zsh", "fish", "dash"):
+            with self.subTest(shell=shell):
+                if not shutil.which(shell):
+                    self.skipTest(f"{shell} is not installed")
+                with mock.patch.dict(os.environ, {"FAKE_SSH_SHELL": shutil.which(shell)}):
+                    self.assertEqual(self.host.read_many("ws-*.json"), expected)
+                    self.assertEqual(self.host.read("_open.json"), "[]\n")
+
+    def test_what_the_login_shell_prints_first_is_ignored(self) -> None:
+        (self.remote_store / "ws-00000001.json").write_text("{}\n")
+        self.host.connect()
+        with mock.patch.dict(os.environ, {"FAKE_SSH_BANNER": "Welcome to build!\nLast login: today\n"}):
+            self.assertEqual(self.host.read_many("ws-*.json"), [("ws-00000001.json", "{}\n")])
+
+    def test_the_store_directory_defaults_to_the_one_local_uses(self) -> None:
+        self.host.connect()
+        home = pathlib.Path(os.environ["FAKE_SSH_REMOTE_HOME"])
+        with mock.patch.dict(os.environ, {"FAKE_SSH_REMOTE_STORE": ""}):
+            self.assertEqual(self.host.read_many("ws-*.json"), [])  # no directory yet: empty, not an error
+            store = home / ".local" / "share" / "kitty-workspaces"
+            store.mkdir(parents=True)
+            (store / "ws-00000001.json").write_text("there\n")
+            self.assertEqual(self.host.read_many("ws-*.json"), [("ws-00000001.json", "there\n")])
+        self.assertEqual(pathlib.Path(hosts.DEFAULT_STORE_DIR).parts[1:], store.relative_to(home).parts)
+
+    def test_one_missing_file_is_file_not_found(self) -> None:
+        self.host.connect()
+        with self.assertRaises(FileNotFoundError):
+            self.host.read("ws-00000001.json")
+        self.assertIsNone(storage.load("ws-00000001", self.host))
+        self.assertEqual(storage.load_open_ids(self.host), [])
+
+    def test_a_file_that_cannot_be_read_or_decoded_does_not_hide_the_others(self) -> None:
+        (self.remote_store / "ws-00000001.json").write_text("fine\n")
+        (self.remote_store / "ws-00000002.json").write_bytes(b"\xff\xfe not utf-8")
+        (self.remote_store / "ws-00000003.json").mkdir()  # cat fails on a directory, for any user
+        (self.remote_store / "ws-odd name.json").write_text("x")
+        self.host.connect()
+        found = dict(self.host.read_many("ws-*.json"))
+        self.assertEqual(sorted(found), ["ws-00000001.json", "ws-00000002.json", "ws-00000003.json", "ws-odd?name.json"])
+        self.assertEqual(found["ws-00000001.json"], "fine\n")
+        self.assertIsInstance(found["ws-00000002.json"], UnicodeDecodeError)
+        self.assertIsInstance(found["ws-00000003.json"], OSError)
+        self.assertNotIsInstance(found["ws-00000003.json"], hosts.HostError)
+        self.assertIsInstance(found["ws-odd?name.json"], ValueError)
+        with self.assertRaises(OSError):
+            self.host.read("ws-00000003.json")
+
+    def test_read_takes_one_file_name_not_a_pattern(self) -> None:
+        (self.remote_store / "ws-00000001.json").write_text("{}\n")
+        self.host.connect()
+        before = self.logged("RUN")
+        with self.assertRaises(ValueError) as raised:
+            self.host.read("ws-*.json")
+        self.assertNotIsInstance(raised.exception, OSError)  # not "file not found": nothing was asked
+        self.assertEqual(self.logged("RUN"), before)
+
+    def test_a_failure_on_the_host_is_a_host_error_with_its_last_line(self) -> None:
+        done = subprocess.CompletedProcess([], 3, stdout=b"", stderr=b"warning\nsh: cannot fork\n")
+        with mock.patch.object(hosts.subprocess, "run", return_value=done), \
+                mock.patch.object(hosts.Ssh, "connected", return_value=True):
+            with self.assertRaises(hosts.HostError) as raised:
+                self.host.read_many("ws-*.json")
+        self.assertEqual(str(raised.exception), "build.example: sh: cannot fork")
+        quiet = subprocess.CompletedProcess([], 3, stdout=b"", stderr=b"")
+        with mock.patch.object(hosts.subprocess, "run", return_value=quiet), \
+                mock.patch.object(hosts.Ssh, "connected", return_value=True):
+            with self.assertRaises(hosts.HostError) as raised:
+                self.host.read_many("ws-*.json")
+        self.assertEqual(str(raised.exception), "build.example: ssh exited with status 3")
+
+    def test_no_answer_and_no_ssh_program_are_host_errors(self) -> None:
+        for failure, text in ((subprocess.TimeoutExpired("ssh", 15), "no answer after 15 seconds"),
+                              (FileNotFoundError("ssh"), "cannot run ssh")):
+            with mock.patch.object(hosts.subprocess, "run", side_effect=failure):
+                with self.assertRaises(hosts.HostError) as raised:
+                    self.host.read_many("ws-*.json")
+                self.assertIn(text, str(raised.exception))
+                self.assertFalse(self.host.connected())
+                self.host.disconnect()  # must not raise
+
+    def test_a_reply_that_is_cut_short_is_a_host_error(self) -> None:
+        whole = b"T FILE ws-00000001.json\n{}\n\nT ok\nT END\n"
+        self.assertEqual(hosts._parse_read_reply(whole, "T"), [("ws-00000001.json", "{}\n")])
+        self.assertEqual(hosts._parse_read_reply(b"T END\n", "T"), [])
+        for cut in (b"", whole[:-1], whole[:-7], b"T FILE ws-00000001.json\n{}\nT END\n"):
+            with self.subTest(cut=cut):
+                with self.assertRaises(hosts.HostError):
+                    hosts._parse_read_reply(cut, "T")
+        with mock.patch.object(hosts.Ssh, "_run", return_value=whole[:-1]):
+            with self.assertRaises(hosts.HostError) as raised:
+                self.host.read_many("ws-*.json")
+        self.assertEqual(str(raised.exception), "build.example: the reply was cut short")
+
+    def test_a_status_line_the_script_does_not_write_is_a_host_error(self) -> None:
+        for garbled in (b"T FILE ws-00000001.json\n{}\n\nT garbled\nT END\n", b"T FILE ws-00000001.json\nok\nT END\n"):
+            with self.subTest(garbled=garbled):
+                with self.assertRaises(hosts.HostError):
+                    hosts._parse_read_reply(garbled, "T")
+        ((name, error),) = hosts._parse_read_reply(b"T FILE ws-00000001.json\n\nT unreadable\nT END\n", "T")
+        self.assertEqual(name, "ws-00000001.json")
+        self.assertIsInstance(error, OSError)
+        self.assertNotIsInstance(error, hosts.HostError)  # that one file, not the host
+
+    def test_file_names_in_a_reply_come_back_sorted(self) -> None:
+        reply = b"T FILE ws-b.json\n2\nT ok\nT FILE ws-a.json\n1\nT ok\nT END\n"
+        self.assertEqual(hosts._parse_read_reply(reply, "T"), [("ws-a.json", "1"), ("ws-b.json", "2")])
+
+    def test_every_read_uses_a_fresh_marker(self) -> None:
+        self.host.connect()
+        with mock.patch.object(hosts.secrets, "token_hex", wraps=hosts.secrets.token_hex) as token:
+            self.host.read_many("ws-*.json")
+            self.host.read_many("ws-*.json")
+        self.assertEqual([c[0] for c in token.call_args_list], [(16,), (16,)])
+
+
+class StoreOverSshTests(_SshTest):
+    """storage.py on a host reached over ssh: the same files mean the same workspaces."""
+
+    def test_scan_lists_the_remote_workspaces_in_one_round_trip(self) -> None:
+        api, web = self.remote_workspace("web"), self.remote_workspace("api")
+        (self.remote_store / "ws-0000000d.json").write_text("{ truncated")
+        self.host.connect()
+        before = self.logged("RUN")
+        workspaces, problems = storage.scan(self.host)
+        self.assertEqual(self.logged("RUN") - before, 1)
+        self.assertEqual(workspaces, [web, api])  # sorted by label: api, web
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("ws-0000000d.json: JSONDecodeError"))
+        self.assertEqual(storage.load(api.id, self.host), api)
+        self.assertEqual(storage.scan(), ([], []))  # this machine's own store is another place
+
+    def test_scan_asks_any_host_once(self) -> None:
+        host = MemoryHost()
+        for label in ("a", "b", "c"):
+            storage.save(ops.new_workspace(label), host)
+        with mock.patch.object(host, "read_many", wraps=host.read_many) as many, \
+                mock.patch.object(host, "read", wraps=host.read) as one, \
+                mock.patch.object(host, "names", wraps=host.names) as names:
+            self.assertEqual(len(storage.scan(host)[0]), 3)
+        self.assertEqual((many.call_count, one.call_count), (1, 0))
+        self.assertEqual([c[0] for c in many.call_args_list], [("ws-*.json",)])
+        self.assertEqual(names.call_count, 1)  # MemoryHost.read_many's own use
+
+    def test_a_host_that_cannot_be_used_is_not_an_empty_or_damaged_store(self) -> None:
+        class Down(MemoryHost):
+            def read(self, name):
+                raise hosts.HostError("build: not connected")
+
+            def read_many(self, pattern):
+                raise hosts.HostError("build: not connected")
+
+        down = Down()
+        for use in (lambda: storage.scan(down), lambda: storage.list_all(down), lambda: storage.load("ws-00000001", down),
+                    lambda: storage.load_open_ids(down), lambda: storage.add_open_id("ws-00000001", down),
+                    lambda: storage.remove_open_id("ws-00000001", down)):
+            with self.assertRaises(hosts.HostError) as raised:
+                use()
+            self.assertNotIsInstance(raised.exception, storage.StoreError)
+        self.assertEqual(down.files, {})  # the open list was not overwritten with a guess
+
+    def test_one_file_reported_as_failed_by_the_host_is_skipped_by_name(self) -> None:
+        class OneBad(MemoryHost):
+            def read_many(self, pattern):
+                return [("ws-00000001.json", PermissionError(13, "Permission denied")), *super().read_many(pattern)]
+
+        host = OneBad()
+        good = ops.new_workspace("good")
+        storage.save(good, host)
+        workspaces, problems = storage.scan(host)
+        self.assertEqual(workspaces, [good])
+        self.assertEqual(problems, ["ws-00000001.json: PermissionError: [Errno 13] Permission denied"])
+
+    def test_loading_a_file_that_cannot_be_read_names_it(self) -> None:
+        class Unreadable(MemoryHost):
+            def read(self, name):
+                raise PermissionError(13, "Permission denied")
+
+        with self.assertRaises(storage.StoreError) as raised:
+            storage.load("ws-00000001", Unreadable())
+        self.assertEqual(str(raised.exception), "ws-00000001.json: PermissionError: [Errno 13] Permission denied")
+
+        class Undecodable(MemoryHost):
+            def read(self, name):
+                return b"\xff".decode("utf-8")
+
+        with self.assertRaises(storage.StoreError) as raised:
+            storage.load("ws-00000001", Undecodable())
+        self.assertTrue(str(raised.exception).startswith("ws-00000001.json: UnicodeDecodeError"))
+
+    def test_a_file_deleted_while_listing_is_skipped_silently(self) -> None:
+        class Gone(MemoryHost):
+            def read_many(self, pattern):
+                return [("ws-00000001.json", FileNotFoundError("ws-00000001.json"))]
+
+        self.assertEqual(storage.scan(Gone()), ([], []))
+
+
+class LocalReadManyTests(_StoreTest):
+    def test_gives_every_matching_file_with_its_text_sorted(self) -> None:
+        for name in ("ws-b.json", "ws-a.json", "_open.json", "ws-c.txt"):
+            hosts.LOCAL.write(name, name.upper())
+        self.assertEqual(hosts.LOCAL.read_many("ws-*.json"), [("ws-a.json", "WS-A.JSON"), ("ws-b.json", "WS-B.JSON")])
+
+    def test_is_empty_when_there_is_no_store_directory(self) -> None:
+        with mock.patch.dict(os.environ, {"KITTY_WORKSPACES_DIR": os.path.join(self._tmp.name, "absent")}):
+            self.assertEqual(hosts.LOCAL.read_many("ws-*.json"), [])
+
+    def test_a_file_that_cannot_be_read_comes_with_its_error(self) -> None:
+        hosts.LOCAL.write("ws-a.json", "fine")
+        os.mkdir(os.path.join(self._tmp.name, "ws-b.json"))  # reading a directory fails, for any user
+        with open(os.path.join(self._tmp.name, "ws-c.json"), "wb") as f:
+            f.write(b"\xff\xfe")
+        with mock.patch.object(hosts.Local, "read", side_effect=hosts.Local.read, autospec=True) as read:
+            found = dict(hosts.LOCAL.read_many("ws-*.json"))
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(found["ws-a.json"], "fine")
+        self.assertIsInstance(found["ws-b.json"], OSError)
+        self.assertEqual(sorted(found), ["ws-a.json", "ws-b.json", "ws-c.json"])
+        workspaces, problems = storage.scan()
+        self.assertEqual(workspaces, [])
+        self.assertEqual([p.split(":")[0] for p in problems], ["ws-a.json", "ws-b.json", "ws-c.json"])
+        self.assertIn("IsADirectoryError", problems[1])
+
+
+class SavedHostsTests(_StoreTest):
+    """The list of remote hosts, kept in this machine's store."""
+
+    def test_add_list_replace_and_remove(self) -> None:
+        self.assertEqual(hosts.saved(), {})
+        hosts.add("devbox", "me@build.example.com")
+        hosts.add("lab", "lab")
+        self.assertEqual(hosts.saved(), {"devbox": "me@build.example.com", "lab": "lab"})
+        hosts.add("lab", "lab2")
+        self.assertEqual(hosts.saved()["lab"], "lab2")
+        self.assertTrue(hosts.remove("lab"))
+        self.assertFalse(hosts.remove("lab"))
+        self.assertEqual(hosts.saved(), {"devbox": "me@build.example.com"})
+
+    def test_the_file_is_in_the_local_store_and_is_not_a_workspace(self) -> None:
+        hosts.add("devbox", "build")
+        self.assertEqual(
+            hosts.LOCAL.read(hosts.HOSTS_FILE), '{\n  "version": 1,\n  "hosts": {\n    "devbox": "build"\n  }\n}\n'
+        )
+        self.assertEqual(os.listdir(self._tmp.name), ["hosts.json"])
+        self.assertEqual(storage.scan(), ([], []))
+        self.assertEqual(storage.load_open_ids(), [])
+
+    def test_bad_names_and_addresses_are_refused_and_nothing_is_saved(self) -> None:
+        for label, address in (("", "build"), ("has space", "build"), ("-x", "build"), ("a" * 33, "build"), ("a/b", "build"),
+                               ("ok\n", "build"), ("ok", "-oProxyCommand=x"), ("ok", "a b"), ("ok", ""), (None, "build")):
+            with self.subTest(label=label, address=address):
+                with self.assertRaises(ValueError):
+                    hosts.add(label, address)
+        self.assertEqual(os.listdir(self._tmp.name), [])
+
+    def test_a_damaged_list_is_an_error_and_is_never_overwritten(self) -> None:
+        damaged = ("{ truncated", "[]", '{"version": 1}', '{"hosts": []}', '{"hosts": {"ok": 7}}',
+                   '{"hosts": {"bad name": "build"}}', '{"hosts": {"ok": "-oProxyCommand=x"}}', '{"hosts": null}')
+        for text in damaged:
+            with self.subTest(text=text):
+                hosts.LOCAL.write(hosts.HOSTS_FILE, text)
+                for use in (hosts.saved, lambda: hosts.add("new", "build"), lambda: hosts.remove("new")):
+                    with self.assertRaises(ValueError) as raised:
+                        use()
+                    self.assertTrue(str(raised.exception).startswith("hosts.json: "), str(raised.exception))
+                self.assertEqual(hosts.LOCAL.read(hosts.HOSTS_FILE), text)
+
+    def test_a_list_from_a_newer_version_is_refused_and_not_rewritten(self) -> None:
+        text = '{"version": 2, "hosts": {"devbox": "build"}}'
+        hosts.LOCAL.write(hosts.HOSTS_FILE, text)
+        for use in (hosts.saved, lambda: hosts.add("new", "build"), lambda: hosts.remove("devbox")):
+            with self.assertRaises(ValueError) as raised:
+                use()
+            self.assertEqual(str(raised.exception), "hosts.json: ValueError: unsupported version 2")
+        self.assertEqual(hosts.LOCAL.read(hosts.HOSTS_FILE), text)
+        hosts.LOCAL.write(hosts.HOSTS_FILE, '{"hosts": {"devbox": "build"}}')  # no version: read as version 1
+        self.assertEqual(hosts.saved(), {"devbox": "build"})
+
+    def test_a_list_that_cannot_be_read_is_an_error_too(self) -> None:
+        os.mkdir(os.path.join(self._tmp.name, hosts.HOSTS_FILE))
+        with self.assertRaises(ValueError) as raised:
+            hosts.saved()
+        self.assertTrue(str(raised.exception).startswith("hosts.json: IsADirectoryError"))
+
+
+class HostsMenuTests(_SshTest):
+    """The menu's "Remote hosts": add a host, forget one, connect, and list its workspaces."""
+
+    def _run(self, ui: "ScriptedUI") -> bool:
+        from workspaces import menu
+
+        return menu.run("hosts", menu.Ctx(anchor=5, self_id=8), ui.as_ui())
+
+    def test_it_is_in_the_base_menu(self) -> None:
+        from workspaces import menu
+
+        self.assertEqual(menu.BASE_MENU[-1], "hosts")
+        self.assertEqual(sorted(menu.BASE_MENU), sorted(menu.COMMANDS))
+
+    def test_adding_a_host_connects_once_and_lists_its_workspaces(self) -> None:
+        from workspaces import menu
+
+        ws = self.remote_workspace("api")
+        ui = ScriptedUI(picks=[(None, 0), None], asks=["devbox", "build.example"])
+        self.assertTrue(self._run(ui))
+        self.assertEqual(hosts.saved(), {"devbox": "build.example"})
+        self.assertEqual(ui.items, [["Add a host"], ["New workspace on devbox", menu.ws_label(ws)]])
+        self.assertEqual(ui.prompts, ["host> ", "devbox> "])
+        for header in filter(None, ui.headers):  # fzf cuts a header line at the window's width
+            self.assertLessEqual(max(len(line) for line in header.splitlines()), 64)
+        self.assertIn("Connecting to build.example", ui.said[0])
+        self.assertEqual(self.logged("LOGIN"), 1)
+        self.assertEqual(os.listdir(self._tmp.name), ["hosts.json"])  # nothing about the remote workspace is kept here
+
+    def test_a_connected_host_is_listed_without_logging_in_again(self) -> None:
+        ws = self.remote_workspace("api")
+        hosts.add("devbox", "build.example")
+        hosts.add("lab", "lab.example")
+        self.host.connect()
+        ui = ScriptedUI(picks=[(None, 1), None])
+        self.assertTrue(self._run(ui))
+        self.assertEqual(
+            ui.items[0], ["Add a host", "devbox  (build.example, connected)", "lab  (lab.example, not connected)"]
+        )
+        self.assertEqual(len(ui.items[1]), 2)
+        self.assertIn(ws.label, ui.items[1][1])
+        self.assertEqual(ui.said, [])
+        self.assertEqual(self.logged("LOGIN"), 1)
+
+    def test_leaving_the_list_of_a_host_s_workspaces_changes_nothing(self) -> None:
+        self.remote_workspace("api")
+        hosts.add("devbox", "build.example")
+        self.host.connect()
+        before = sorted((p.name, p.read_bytes()) for p in self.remote_store.iterdir())
+        from workspaces import menu
+
+        with mock.patch.object(menu.kr, "_run") as kitty:
+            self.assertTrue(self._run(ScriptedUI(picks=[(None, 1), None])))
+        kitty.assert_not_called()
+        self.assertEqual(sorted((p.name, p.read_bytes()) for p in self.remote_store.iterdir()), before)
+
+    def test_cancelling_the_host_list_contacts_no_host(self) -> None:
+        hosts.add("devbox", "build.example")
+        self.assertTrue(self._run(ScriptedUI(picks=[None])))
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_failed_login_is_a_failure_that_stays_on_screen(self) -> None:
+        hosts.add("devbox", "build.example")
+        ui = ScriptedUI(picks=[(None, 1)])
+        with mock.patch.dict(os.environ, {"FAKE_SSH_REFUSE": "1"}):
+            self.assertFalse(self._run(ui))
+        self.assertEqual(ui.said[-1], "Failed: could not connect to build.example")
+        self.assertEqual(len(ui.items), 1)  # no workspace list was shown
+
+    def test_damaged_remote_files_are_named_above_the_list(self) -> None:
+        self.remote_workspace("api")
+        (self.remote_store / "ws-0000000d.json").write_text("{ truncated")
+        hosts.add("devbox", "build.example")
+        ui = ScriptedUI(picks=[(None, 1), None])
+        self.assertTrue(self._run(ui))
+        self.assertIn("skipped ws-0000000d.json: JSONDecodeError", ui.headers[1])
+
+    def test_only_damaged_remote_files_are_named_above_an_otherwise_empty_list(self) -> None:
+        (self.remote_store / "ws-0000000d.json").write_text("{ truncated")
+        hosts.add("devbox", "build.example")
+        ui = ScriptedUI(picks=[(None, 1), None])
+        self.assertTrue(self._run(ui))
+        self.assertEqual(ui.items[1], ["New workspace on devbox"])
+        self.assertIn("skipped ws-0000000d.json: JSONDecodeError", ui.headers[1])
+
+    def test_forgetting_a_host_closes_its_connection_and_asks_first(self) -> None:
+        self.remote_workspace("api")
+        hosts.add("devbox", "build.example")
+        self.host.connect()
+        ui = ScriptedUI(picks=[("ctrl-x", 1)], confirms=[False])
+        self.assertTrue(self._run(ui))
+        self.assertEqual(hosts.saved(), {"devbox": "build.example"})
+        self.assertTrue(self.host.connected())
+        ui = ScriptedUI(picks=[("ctrl-x", 1)], confirms=[True])
+        self.assertTrue(self._run(ui))
+        self.assertEqual(hosts.saved(), {})
+        self.assertFalse(self.host.connected())
+        self.assertEqual(len(list(self.remote_store.iterdir())), 1)  # the workspace on the host is untouched
+
+    def test_ctrl_x_on_add_a_host_does_nothing(self) -> None:
+        ui = ScriptedUI(picks=[("ctrl-x", 0)])  # no answers scripted: asking for a name would fail
+        self.assertTrue(self._run(ui))
+        self.assertEqual((ui.prompts, ui.said, hosts.saved()), (["host> "], [], {}))
+
+    def test_the_host_list_offers_ctrl_x(self) -> None:
+        from workspaces import menu
+
+        offered = []
+
+        def choose(items, prompt, expect=(), header=None):
+            offered.append(expect)
+            return None
+
+        ui = menu.UI(choose=choose, ask=None, confirm=None, say=None)
+        self.assertTrue(menu.run("hosts", menu.Ctx(anchor=5, self_id=8), ui))
+        self.assertEqual(offered, [("ctrl-x",)])
+
+    def test_a_blank_or_cancelled_answer_adds_nothing(self) -> None:
+        for asks in ([""], [None], ["devbox", ""], ["devbox", None]):
+            with self.subTest(asks=asks):
+                self.assertTrue(self._run(ScriptedUI(picks=[(None, 0)], asks=asks)))
+                self.assertEqual(hosts.saved(), {})
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_bad_address_is_a_failure_and_adds_nothing(self) -> None:
+        ui = ScriptedUI(picks=[(None, 0)], asks=["devbox", "-oProxyCommand=evil"])
+        self.assertFalse(self._run(ui))
+        self.assertIn("not an ssh address", ui.said[-1])
+        self.assertEqual(hosts.saved(), {})
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_damaged_host_list_is_a_failure_that_names_the_file(self) -> None:
+        hosts.LOCAL.write(hosts.HOSTS_FILE, "{ truncated")
+        ui = ScriptedUI(picks=[])
+        self.assertFalse(self._run(ui))
+        self.assertTrue(ui.said[-1].startswith("Failed: hosts.json: "))
+        self.assertEqual(hosts.LOCAL.read(hosts.HOSTS_FILE), "{ truncated")
+
+
+# ---- workspaces on another machine: writing, zmx there, attaching, opening ---------------------
+
+
+class SshWriteTests(_SshTest):
+    """Writing a store file on another machine, through the stand-in ssh and a real shell."""
+
+    def test_what_is_written_is_what_is_there_under_every_login_shell(self) -> None:
+        texts = ['{"label": "caf\u00e9 \u2603"}\n', "no newline at the end", "", "$HOME `id` $(id) 'q' \"d\" \\n %s\n\n"]
+        self.host.connect()
+        for shell in ("sh", "bash", "zsh", "fish", "dash"):
+            with self.subTest(shell=shell):
+                if not shutil.which(shell):
+                    self.skipTest(f"{shell} is not installed")
+                with mock.patch.dict(os.environ, {"FAKE_SSH_SHELL": shutil.which(shell)}):
+                    for text in texts:
+                        self.host.write("ws-00000001.json", text)
+                        self.assertEqual((self.remote_store / "ws-00000001.json").read_bytes(), text.encode("utf-8"))
+                        self.assertEqual(self.host.read("ws-00000001.json"), text)
+        self.assertEqual(os.listdir(self.remote_store), ["ws-00000001.json"])  # no temporary file is left
+
+    def test_the_store_directory_is_made_when_it_is_not_there(self) -> None:
+        self.host.connect()
+        with mock.patch.dict(os.environ, {"FAKE_SSH_REMOTE_STORE": ""}):
+            self.host.write("ws-00000001.json", "{}\n")
+        store = pathlib.Path(os.environ["FAKE_SSH_REMOTE_HOME"]) / ".local" / "share" / "kitty-workspaces"
+        self.assertEqual((store / "ws-00000001.json").read_text(), "{}\n")
+
+    def test_text_that_does_not_arrive_whole_leaves_the_old_file(self) -> None:
+        self.host.connect()
+        self.host.write("ws-00000001.json", "old\n")
+        script = hosts._WRITE_SCRIPT.format(store="$HOME/unused", name="ws-00000001.json", size=100)
+        with self.assertRaises(hosts.HostError) as raised:
+            self.host._run(script, b"only part of it")
+        self.assertEqual(str(raised.exception), "build.example: the file did not arrive whole")
+        self.assertEqual((self.remote_store / "ws-00000001.json").read_text(), "old\n")
+        self.assertEqual(os.listdir(self.remote_store), ["ws-00000001.json"])
+
+    def test_the_text_goes_on_standard_input_and_the_command_cannot_log_in(self) -> None:
+        done = subprocess.CompletedProcess([], 0, stdout=b"", stderr=b"")
+        with mock.patch.object(hosts.subprocess, "run", return_value=done) as run:
+            self.host.write("ws-00000001.json", "caf\u00e9")
+        argv, kwargs = run.call_args[0][0], run.call_args[1]
+        options = [argv[i + 1] for i, word in enumerate(argv) if word == "-o"]
+        self.assertEqual(
+            sorted(options),
+            sorted([f"ControlPath={self.host._control_path()}", "ControlMaster=no", "BatchMode=yes", "ProxyCommand=false"]),
+        )
+        self.assertEqual(kwargs["input"], "caf\u00e9".encode("utf-8"))
+        self.assertNotIn("stdin", kwargs)
+        self.assertEqual(kwargs["timeout"], hosts.SSH_TIMEOUT)
+        self.assertIn("-ne 5 ]", argv[-1])  # the size in bytes, not in characters
+
+    def test_without_a_connection_a_write_fails_at_once_and_never_logs_in(self) -> None:
+        with self.assertRaises(hosts.HostError) as raised:
+            self.host.write("ws-00000001.json", "{}")
+        self.assertEqual(str(raised.exception), "build.example: not connected")
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_name_a_shell_could_run_is_refused(self) -> None:
+        self.host.connect()
+        for bad in ("x; rm -rf y", "$(id)", "a b", "../x", "a/b", "x\n", "ws-*.json"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.host.write(bad, "{}")
+        self.assertEqual(self.logged("RUN"), 1)  # the connect only
+        self.assertEqual(os.listdir(self.remote_store), [])
+
+    def test_the_store_saves_and_loads_a_workspace_there_in_the_same_text_as_here(self) -> None:
+        ws = ops.new_workspace("api")
+        ops.add_window(ws, "w", "/tmp")
+        self.host.connect()
+        storage.save(ws, self.host)
+        self.assertEqual(storage.load(ws.id, self.host), ws)
+        storage.save(ws)  # on this machine
+        here = pathlib.Path(self._tmp.name) / f"{ws.id}.json"
+        self.assertEqual((self.remote_store / f"{ws.id}.json").read_bytes(), here.read_bytes())
+
+    def test_the_scripts_survive_any_login_shell(self) -> None:
+        # They are sent inside single quotes. A quote would end them; fish also reads \\ inside them.
+        for script in (hosts._WRITE_SCRIPT, hosts._ZMX_CHECK_SCRIPT):
+            self.assertNotIn("'", script)
+            self.assertNotIn("\\", script)
+
+    def test_a_host_that_allows_no_more_sessions_says_so(self) -> None:
+        refused = subprocess.CompletedProcess(
+            [], 255, stdout=b"",
+            stderr=b"mux_client_request_session: session request failed: Session open refused by peer\n"
+                   b"banner exchange: Connection to UNKNOWN port 65535: Broken pipe\n",
+        )
+        with mock.patch.object(hosts.subprocess, "run", return_value=refused), \
+                mock.patch.object(hosts.Ssh, "connected", return_value=True):
+            with self.assertRaises(hosts.HostError) as raised:
+                self.host.read_many("ws-*.json")
+        self.assertIn("allows no more sessions", str(raised.exception))
+        self.assertNotIn("UNKNOWN port", str(raised.exception))
+
+
+class RemoteZmxTests(_SshTest):
+    """Which zmx runs on another machine (config.json), and the check that it can run there."""
+
+    def test_the_machine_is_the_host_part_of_the_address(self) -> None:
+        self.assertEqual(hosts.Ssh("me@build.example").machine, "build.example")
+        self.assertEqual(hosts.Ssh("build.example").machine, "build.example")
+        self.assertEqual(hosts.Ssh("alias").machine, "alias")
+
+    def test_config_names_zmx_by_machine_then_default_then_plain_zmx(self) -> None:
+        user_at = hosts.Ssh("me@build.example")
+        self.use_config({"zmxPath": {"default": "/default/zmx", "hosts": {"build.example": "~/opt/bin/zmx", "other": "/other/zmx"}}})
+        self.assertEqual(user_at._zmx_word(), '"$HOME/opt/bin/zmx"')
+        self.assertEqual(hosts.Ssh("elsewhere.example")._zmx_word(), '"/default/zmx"')
+        self.use_config({"zmxPath": {"hosts": {"other": "/other/zmx"}}})
+        self.assertEqual(user_at._zmx_word(), '"zmx"')
+        self.use_config({})
+        self.assertEqual(user_at._zmx_word(), '"zmx"')
+
+    def test_this_machine_s_own_name_is_not_used_for_another_machine(self) -> None:
+        self.use_config({"zmxPath": {"hosts": {"this-machine": "/mine/zmx", "build.example": "/theirs/zmx"}}})
+        with mock.patch.object(hosts.socket, "gethostname", return_value="this-machine"):
+            self.assertEqual(self.host._zmx_word(), '"/theirs/zmx"')
+
+    def test_a_zmx_that_can_run_there_passes_under_every_login_shell(self) -> None:
+        full = self.remote_program("somewhere/zmx")
+        self.remote_program("opt/bin/zmx")
+        on_path = self.remote_program("bin dir/zmx").parent
+        self.host.connect()
+        for shell in ("sh", "bash", "zsh", "fish", "dash"):
+            with self.subTest(shell=shell):
+                if not shutil.which(shell):
+                    self.skipTest(f"{shell} is not installed")
+                with mock.patch.dict(os.environ, {"FAKE_SSH_SHELL": shutil.which(shell)}):
+                    self.use_config({"zmxPath": {"default": str(full)}})
+                    self.host.check_zmx()
+                    self.use_config({"zmxPath": {"hosts": {"build.example": "~/opt/bin/zmx"}}})  # ~ is the home THERE
+                    self.host.check_zmx()
+                    self.use_config({})
+                    with mock.patch.dict(os.environ, {"FAKE_SSH_REMOTE_PATH": f"{on_path}:/usr/bin:/bin"}):
+                        self.host.check_zmx()
+
+    def test_the_check_is_one_question_to_the_host(self) -> None:
+        self.use_config({"zmxPath": {"default": str(self.remote_program("zmx"))}})
+        self.host.connect()
+        before = self.logged("RUN")
+        self.host.check_zmx()
+        self.assertEqual(self.logged("RUN") - before, 1)
+
+    def test_a_named_zmx_that_is_not_a_program_there_says_where_to_name_it(self) -> None:
+        plain = pathlib.Path(os.environ["FAKE_SSH_REMOTE_HOME"]) / "plain-file"
+        plain.write_text("x")
+        self.host.connect()
+        for path in ("/nonexistent/zmx", str(plain), os.environ["FAKE_SSH_REMOTE_HOME"], "~/absent/zmx"):
+            with self.subTest(path=path):
+                config = self.use_config({"zmxPath": {"hosts": {"build.example": path}}})
+                with self.assertRaises(hosts.HostError) as raised:
+                    self.host.check_zmx()
+                message = str(raised.exception)
+                self.assertTrue(message.startswith(f"build.example: {path} is not a program there."), message)
+                self.assertIn(str(config), message)
+                self.assertIn('"build.example"', message)
+
+    def test_no_zmx_on_the_path_a_command_gets_there_says_where_to_name_it(self) -> None:
+        config = self.use_config({})
+        self.host.connect()
+        with mock.patch.dict(os.environ, {"FAKE_SSH_REMOTE_PATH": "/usr/bin:/bin"}):
+            with self.assertRaises(hosts.HostError) as raised:
+                self.host.check_zmx()
+        message = str(raised.exception)
+        self.assertTrue(message.startswith("build.example: zmx is not on the PATH that a command gets there."), message)
+        self.assertIn(str(config), message)
+
+    def test_a_path_the_remote_shells_could_misread_is_refused_before_anything_is_sent(self) -> None:
+        self.host.connect()
+        before = self.log.read_text()
+        for path in ("bin/zmx", "./zmx", "~other/zmx", "-c", "-zmx", "/x'y/zmx", '/x"y/zmx', "/x$(id)/zmx", "/x`id`/zmx", "/x\\y/zmx", "/x\ny/zmx"):
+            with self.subTest(path=path):
+                config = self.use_config({"zmxPath": {"default": path}})
+                for use in (self.host.check_zmx, lambda: self.host.attach_command("win-11111111", None)):
+                    with self.assertRaises(hosts.HostError) as raised:
+                        use()
+                    self.assertTrue(str(raised.exception).startswith(f"{config} names "), str(raised.exception))
+        self.assertEqual(self.log.read_text(), before)
+
+    def test_a_damaged_config_file_is_an_error_that_names_it(self) -> None:
+        config = pathlib.Path(self._base.name) / "config.json"
+        config.write_text("{ truncated")
+        self.host.connect()
+        with mock.patch.object(hosts, "CONFIG_FILE", config):
+            with self.assertRaises(hosts.HostError) as raised:
+                self.host.check_zmx()
+        self.assertTrue(str(raised.exception).startswith(f"{config}: JSONDecodeError"))
+
+    def test_without_a_connection_the_check_fails_at_once_and_never_logs_in(self) -> None:
+        with self.assertRaises(hosts.HostError) as raised:
+            self.host.check_zmx()
+        self.assertEqual(str(raised.exception), "build.example: not connected")
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_reply_that_makes_no_sense_is_a_host_error(self) -> None:
+        for reply in (b"", b"found\n", b"Welcome!\n"):
+            with mock.patch.object(hosts.Ssh, "_run", return_value=reply):
+                with self.assertRaises(hosts.HostError) as raised:
+                    self.host.check_zmx()
+            self.assertEqual(str(raised.exception), "build.example: the reply was not in the expected form")
+
+    def test_what_the_login_shell_prints_first_does_not_confuse_the_check(self) -> None:
+        self.host.connect()
+        self.use_config({"zmxPath": {"default": str(self.remote_program("zmx"))}})
+        with mock.patch.dict(os.environ, {"FAKE_SSH_BANNER": "zmx-missing\n"}):
+            self.host.check_zmx()  # the answer is the last line
+        self.use_config({"zmxPath": {"default": "/nonexistent/zmx"}})
+        with mock.patch.dict(os.environ, {"FAKE_SSH_BANNER": "zmx-found\n"}):
+            with self.assertRaises(hosts.HostError) as raised:
+                self.host.check_zmx()
+        self.assertIn("is not a program there", str(raised.exception))
+
+
+class AttachCommandTests(_SshTest):
+    """What a kitty window runs to attach to a zmx session on another machine."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # A stand-in zmx on the "other machine" that says what it was asked and where it was started.
+        self.zmx = self.remote_program("opt/bin/zmx", 'echo "$* in $(pwd -P)"')
+        self.use_config({"zmxPath": {"hosts": {"build.example": "~/opt/bin/zmx"}}})
+        self.home = os.path.realpath(os.environ["FAKE_SSH_REMOTE_HOME"])
+
+    def run_attach(self, cwd: str | None) -> subprocess.CompletedProcess:
+        """Run the ssh command that attaches. What a window does around it: LostConnectionTests."""
+        argv = self.host._attach_argv("win-11111111", cwd)
+        return subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+
+    def test_it_asks_for_a_terminal_and_cannot_log_in_by_itself(self) -> None:
+        argv, start_in = self.host.attach_command("win-11111111", "/some/where")
+        self.assertIsNone(start_in)  # the directory is on the other machine: kitty must not look for it here
+        dashes = argv.index("--")
+        self.assertIn("-t", argv[:dashes])
+        options = [argv[i + 1] for i, word in enumerate(argv[:dashes]) if word == "-o"]
+        self.assertEqual(
+            sorted(options),
+            sorted([f"ControlPath={self.host._control_path()}", "ControlMaster=no", "BatchMode=yes", "ProxyCommand=false"]),
+        )
+        self.assertEqual(argv[dashes + 1], "build.example")
+        self.assertEqual(len(argv), dashes + 3)  # the address, then the whole command as ONE word
+        self.assertTrue(argv[-1].startswith("sh -c '"))
+        self.assertNotIn("\\", argv[-1])  # fish reads a backslash inside single quotes
+
+    def test_on_this_machine_it_is_the_zmx_command_and_kitty_starts_it_in_the_directory(self) -> None:
+        with mock.patch.object(hosts.Local, "zmx_argv", side_effect=lambda *args: ["/here/zmx", *args]):
+            self.assertEqual(
+                hosts.LOCAL.attach_command("win-11111111", "/some/where"),
+                (["/here/zmx", "attach", "win-11111111"], "/some/where"),
+            )
+        self.assertIsNone(hosts.LOCAL.address)
+        self.assertEqual(self.host.address, "build.example")
+
+    def test_it_attaches_in_the_window_s_directory_under_every_login_shell(self) -> None:
+        there = pathlib.Path(self.home) / "src dir" / "caf\u00e9"
+        there.mkdir(parents=True)
+        self.host.connect()
+        for shell in ("sh", "bash", "zsh", "fish", "dash"):
+            with self.subTest(shell=shell):
+                if not shutil.which(shell):
+                    self.skipTest(f"{shell} is not installed")
+                with mock.patch.dict(os.environ, {"FAKE_SSH_SHELL": shutil.which(shell)}):
+                    done = self.run_attach(str(there))
+                    self.assertEqual((done.returncode, done.stdout), (0, f"attach win-11111111 in {there}\n"), done.stderr)
+                    done = self.run_attach(None)
+                    self.assertEqual(done.stdout, f"attach win-11111111 in {self.home}\n", done.stderr)
+
+    def test_a_directory_that_is_not_there_starts_the_session_in_the_home_directory(self) -> None:
+        self.host.connect()
+        done = self.run_attach("/nonexistent/dir")
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, f"attach win-11111111 in {self.home}\n", ""))
+
+    def test_a_directory_name_a_shell_could_run_is_left_out(self) -> None:
+        self.host.connect()
+        marker = pathlib.Path(self.home) / "RAN"
+        for cwd in (f"/tmp/$(touch {marker})", f"/tmp/`touch {marker}`", f'/tmp/"; touch {marker}; "', f"/tmp/'; touch {marker}; '", "/tmp/a\nb",
+                    "-", "-L", "relative/dir", "~/dir"):
+            with self.subTest(cwd=cwd):
+                argv, _ = self.host.attach_command("win-11111111", cwd)
+                self.assertNotIn("cd ", argv[-1])
+                done = self.run_attach(cwd)
+                self.assertEqual(done.stdout, f"attach win-11111111 in {self.home}\n", done.stderr)
+                self.assertFalse(marker.exists())
+
+    def test_a_session_name_a_shell_could_run_is_refused(self) -> None:
+        for bad in ("win-1; id", "$(id)", "a b", "", "win\n", "-win", "--"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.host.attach_command(bad, None)
+
+    def test_without_a_connection_the_ssh_that_attaches_ends_at_once_with_255_and_does_not_log_in(self) -> None:
+        done = self.run_attach(None)
+        self.assertEqual((done.returncode, done.stdout), (255, ""))  # 255: what a window takes for a lost connection
+        self.assertEqual(self.log.read_text(), "")
+
+
+class RemoteWorkspaceTests(_SshTest):
+    """Opening and creating a workspace that lives on another machine."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.host.connect()
+
+    def state(self, *windows: dict) -> list:
+        return [{"id": 1, "tabs": [{"id": 2, "windows": list(windows)}]}]
+
+    def launches(self, fake: "FakeKitty") -> list[list[str]]:
+        return [c for c in fake.calls if c[0] == "launch"]
+
+    def test_its_windows_attach_over_ssh_and_carry_the_host(self) -> None:
+        ws = self.remote_workspace("api")
+        win = ws.tabs[0].windows[0]  # its cwd is /tmp, which exists on this machine too
+        fake = FakeKitty(self.state({"id": 5, "user_vars": {}}))
+        with mock.patch.object(kr, "_run", side_effect=fake):
+            self.assertEqual(kr.open_workspace(ws, anchor=5, host=self.host), "opened")
+        (launch,) = self.launches(fake)
+        variables = [launch[i + 1] for i, word in enumerate(launch) if word == "--var"]
+        self.assertEqual(
+            sorted(variables), sorted([f"kitty_workspace={ws.id}", f"kitty_window={win.id}", "kitty_host=build.example"])
+        )
+        self.assertNotIn("--cwd", launch)  # the directory is looked for on the other machine, by the command
+        command, _ = self.host.attach_command(win.id, win.cwd)
+        self.assertEqual(launch[-len(command):], command)
+
+    def test_it_is_saved_on_its_machine_and_nothing_about_it_is_kept_here(self) -> None:
+        ws = self.remote_workspace("api")
+        fake = FakeKitty(self.state({"id": 5, "user_vars": {}}))
+        with mock.patch.object(kr, "_run", side_effect=fake):
+            kr.open_workspace(ws, anchor=5, host=self.host)
+        stored = storage.load(ws.id, self.host)
+        self.assertEqual([w.state for t in stored.tabs for w in t.windows], [STATE_OPEN])
+        self.assertEqual(os.listdir(self._tmp.name), [])  # no file here, and not in the list for startup restore
+
+    def test_a_workspace_on_this_machine_is_opened_as_before(self) -> None:
+        ws = ops.new_workspace("here")
+        ops.add_window(ws, "w", None)
+        storage.save(ws)
+        before = self.log.read_text()
+        fake = FakeKitty(self.state({"id": 5, "user_vars": {}}))
+        with mock.patch.object(kr, "_run", side_effect=fake):
+            kr.open_workspace(ws, anchor=5)
+        (launch,) = self.launches(fake)
+        self.assertFalse([word for word in launch if word.startswith("kitty_host=")])
+        self.assertEqual(launch[-3:], hosts.LOCAL.zmx_argv("attach", ws.tabs[0].windows[0].id))
+        self.assertEqual(storage.load_open_ids(), [ws.id])
+        self.assertEqual(self.log.read_text(), before)  # no host was asked anything
+
+    def test_switching_away_from_it_closes_its_windows_and_asks_its_machine_nothing(self) -> None:
+        there = self.remote_workspace("there")
+        there_win = there.tabs[0].windows[0]
+        # A workspace on this machine with the same ids must not be mistaken for it.
+        storage.save(there)
+        here = ops.new_workspace("here")
+        ops.add_window(here, "w", None)
+        storage.save(here)
+        storage.add_open_id(there.id)  # the one here counts as open
+        remote_file = (self.remote_store / f"{there.id}.json").read_bytes()
+        local_twin = (pathlib.Path(self._tmp.name) / f"{there.id}.json").read_bytes()
+        before = self.log.read_text()
+        linked = {"kitty_workspace": there.id, "kitty_window": there_win.id, "kitty_host": "build.example"}
+        fake = FakeKitty(self.state({"id": 5, "user_vars": linked}))
+        with mock.patch.object(kr, "_run", side_effect=fake):
+            self.assertEqual(kr.open_workspace(here, anchor=5), "opened")
+        self.assertIn(["close-window", "--match", "id:5"], fake.calls)
+        self.assertEqual((self.remote_store / f"{there.id}.json").read_bytes(), remote_file)
+        self.assertEqual((pathlib.Path(self._tmp.name) / f"{there.id}.json").read_bytes(), local_twin)
+        self.assertEqual(storage.load_open_ids(), [there.id, here.id])
+        self.assertEqual(self.log.read_text(), before)
+
+    def test_a_new_workspace_is_stored_on_the_machine_it_is_for(self) -> None:
+        self.remote_workspace("one")
+        self.remote_workspace("two")
+        made = actions.create_workspace(None, self.host)
+        self.assertEqual(made.label, "workspace 3")  # counted there, not here
+        self.assertEqual(storage.load(made.id, self.host), made)
+        self.assertEqual(os.listdir(self._tmp.name), [])
+        named = actions.create_workspace("api", self.host)
+        self.assertEqual(storage.load(named.id, self.host).label, "api")
+
+    def test_a_failure_to_save_it_there_is_reported_and_the_window_the_user_came_from_stays(self) -> None:
+        ws = self.remote_workspace("api")
+        fake = FakeKitty(self.state({"id": 5, "user_vars": {}}))
+        self.host.disconnect()
+        with mock.patch.object(kr, "_run", side_effect=fake):
+            with self.assertRaises(hosts.HostError):
+                kr.open_workspace(ws, anchor=5, host=self.host)
+        self.assertNotIn(["close-window", "--match", "id:5"], fake.calls)  # the window the user came from stays
+
+
+class RemoteWindowKeysTests(_StoreTest):
+    """The keys bound to kittens, pressed in a window whose workspace is on another machine.
+
+    kitty must not wait for another machine. So inside kitty a key only starts a background
+    process (workspace_action.py) and returns. It must not act on a workspace of this
+    machine that happens to have the same ids.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ws = ops.new_workspace("twin")
+        self.win = ops.add_window(self.ws, "editor", None)
+        storage.save(self.ws)  # on this machine, with the ids the remote window carries
+        linked = {"kitty_workspace": self.ws.id, "kitty_window": self.win.id, "kitty_host": "build.example"}
+        self.state = [{"id": 1, "tabs": [{"id": 2, "title": "shell", "windows": [{"id": 5, "user_vars": linked}]}]}]
+        self.before = (pathlib.Path(self._tmp.name) / f"{self.ws.id}.json").read_bytes()
+
+    def boss(self) -> "FakeBoss":
+        boss = FakeBoss(FakeKitty(self.state), window_ids=(5,))
+        boss.window_id_map[5] = types.SimpleNamespace(user_vars=self.state[0]["tabs"][0]["windows"][0]["user_vars"])
+        return boss
+
+    def press(self, kitten: str, *args: str, answer: str | None = None) -> "FakeBoss":
+        boss = self.boss()
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO), \
+                mock.patch.object(actions.subprocess, "run") as run, \
+                mock.patch.object(hosts.subprocess, "run") as ssh:
+            load_kitten(kitten)["handle_result"]([kitten, *args], answer, 5, boss)
+        run.assert_not_called()  # no zmx was run inside kitty
+        ssh.assert_not_called()  # and kitty did not wait for the other machine
+        return boss
+
+    def unchanged(self) -> bool:
+        return (pathlib.Path(self._tmp.name) / f"{self.ws.id}.json").read_bytes() == self.before
+
+    def started(self, boss: "FakeBoss") -> list:
+        """What the one command kitty was given starts in the background: [title, action, arguments...]."""
+        (call,) = boss.fake.calls
+        self.assertEqual(call[:3], ["launch", "--type=background", "--allow-remote-control"])
+        self.assertEqual(call[3:5], [kc.kitty_bin(), "+launch"])
+        self.assertEqual(call[5], os.path.join(kr.config_dir(), "workspace_action.py"))
+        self.assertEqual(len(call), 7)  # the whole request is ONE word
+        return json.loads(call[6])
+
+    def test_each_key_starts_its_action_in_the_background_and_does_nothing_else(self) -> None:
+        cases = (
+            ("new_window.py", (), None, ["New workspace window", "new_window", 5, "tab"]),
+            ("new_window.py", ("vsplit",), None, ["New workspace window", "new_window", 5, "vsplit"]),
+            ("new_window.py", ("hsplit",), None, ["New workspace window", "new_window", 5, "hsplit"]),
+            ("window_kill.py", (), None, ["Kill window", "kill_window", 5]),
+            ("workspace_tab_rename.py", (), "new \"name\" $HOME", ["Rename tab", "rename_tab", 5, "new \"name\" $HOME"]),
+            ("workspace_rename.py", (), "caf\u00e9 one", ["Rename workspace", "rename_workspace", 5, "caf\u00e9 one"]),
+        )
+        for kitten, args, answer, request in cases:
+            with self.subTest(kitten=kitten, args=args):
+                boss = self.press(kitten, *args, answer=answer)
+                self.assertEqual(boss.errors, [])
+                self.assertEqual(self.started(boss), request)
+                self.assertTrue(self.unchanged())
+
+    def test_every_action_a_key_asks_for_is_one_the_background_program_knows(self) -> None:
+        program = load_kitten("workspace_action.py")
+        asked = set()
+        for kitten, args, answer in (("new_window.py", (), None), ("window_kill.py", (), None),
+                                     ("workspace_tab_rename.py", (), "x"), ("workspace_rename.py", (), "x")):
+            asked.add(self.started(self.press(kitten, *args, answer=answer))[1])
+        self.assertEqual(asked | {"mark_closed"}, set(program["ACTIONS"]))
+
+    def test_a_blank_name_starts_nothing(self) -> None:
+        for kitten in ("workspace_tab_rename.py", "workspace_rename.py"):
+            self.assertEqual(self.press(kitten, answer="").fake.calls, [])
+
+    def test_a_background_process_that_cannot_be_started_is_reported(self) -> None:
+        boss = self.boss()
+        boss.call_remote_control = mock.Mock(side_effect=ValueError("no such program"))
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO):
+            load_kitten("window_kill.py")["handle_result"](["window_kill.py"], None, 5, boss)
+        self.assertEqual(len(boss.errors), 1)
+        self.assertIn("no such program", boss.errors[0][1])
+
+    def test_inside_kitty_an_action_for_another_machine_is_refused(self) -> None:
+        # The picker's menu and the key kittens share these functions. If one of them ever ran
+        # for a remote window inside kitty, it would freeze kitty while the other machine answers.
+        boss = self.boss()
+        for action in (lambda: actions.new_window(5), lambda: actions.kill_window(5), lambda: actions.rename_tab(5, "x"),
+                       lambda: actions.rename_window_workspace(5, "x")):
+            with kr.inside_kitty(boss, 5), mock.patch.object(hosts.subprocess, "run") as ssh:
+                with self.assertRaises(RuntimeError) as raised:
+                    action()
+            self.assertIn("build.example", str(raised.exception))
+            self.assertIn("background", str(raised.exception))
+            ssh.assert_not_called()
+        self.assertTrue(self.unchanged())
+
+    def test_closing_the_workspace_s_windows_closes_them_and_changes_nothing_here(self) -> None:
+        boss = self.press("close_workspace_window.py")
+        self.assertEqual(boss.errors, [])
+        self.assertIn(["close-window", "--match", "id:5"], boss.fake.calls)
+        self.assertFalse([c for c in boss.fake.calls if c[0] == "launch"])  # the watcher records each close
+        self.assertTrue(self.unchanged())  # the workspace here with the same ids is not marked detached
+
+    def test_when_such_a_window_closes_the_watcher_has_it_recorded_in_the_background(self) -> None:
+        watcher = load_kitten("workspace_watcher.py")
+        ops.set_state(self.ws, self.win.id, STATE_OPEN)
+        storage.save(self.ws)
+        boss = self.boss()
+        remote_window = types.SimpleNamespace(user_vars=self.state[0]["tabs"][0]["windows"][0]["user_vars"])
+        with mock.patch.object(hosts.subprocess, "run") as ssh:
+            watcher["on_close"](boss, remote_window, {})
+        ssh.assert_not_called()
+        (call,) = boss.fake.calls
+        # No grant: recording a close needs no control over kitty, and a failure opens no error window.
+        self.assertEqual(call[:2], ["launch", "--type=background"])
+        self.assertNotIn("--allow-remote-control", call)
+        self.assertEqual(json.loads(call[-1]), ["", "mark_closed", self.ws.id, self.win.id, "build.example"])
+        self.assertEqual(storage.load(self.ws.id).tabs[0].windows[0].state, STATE_OPEN)  # nothing recorded here
+        local_window = types.SimpleNamespace(user_vars={"kitty_workspace": self.ws.id, "kitty_window": self.win.id})
+        watcher["on_close"](boss, local_window, {})
+        self.assertEqual(len(boss.fake.calls), 1)  # a window of this machine is recorded at once, as before
+        self.assertEqual(storage.load(self.ws.id).tabs[0].windows[0].state, STATE_DETACHED)
+
+    def test_a_watcher_that_cannot_start_the_background_process_does_not_break_the_window(self) -> None:
+        watcher = load_kitten("workspace_watcher.py")
+        boss = self.boss()
+        boss.call_remote_control = mock.Mock(side_effect=ValueError("boom"))
+        remote_window = types.SimpleNamespace(user_vars=self.state[0]["tabs"][0]["windows"][0]["user_vars"])
+        with mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+            watcher["on_close"](boss, remote_window, {})  # must not raise
+        self.assertIn("boom", err.getvalue())
+
+    def test_the_same_keys_still_work_in_a_window_of_this_machine(self) -> None:
+        del self.state[0]["tabs"][0]["windows"][0]["user_vars"]["kitty_host"]
+        boss = self.boss()
+        load_kitten("new_window.py")["handle_result"](["new_window.py", "vsplit"], None, 5, boss)
+        self.assertEqual(boss.errors, [])
+        self.assertFalse([c for c in boss.fake.calls if "--type=background" in c])
+        self.assertEqual(len(storage.load(self.ws.id).tabs[0].windows), 2)
+
+
+class BackgroundActionTests(_SshTest):
+    """workspace_action.py: what the background process does for a window of a remote workspace."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.host.connect()
+        self.zmx = self.remote_program("opt/bin/zmx", f'echo "$*" >> "{self._base.name}/zmx_calls"')
+        self.use_config({"zmxPath": {"hosts": {"build.example": "~/opt/bin/zmx"}}})
+        self.program = load_kitten("workspace_action.py")
+        self.ws = self.remote_workspace("api")
+        self.win = self.ws.tabs[0].windows[0]  # its cwd is /tmp
+        linked = {"kitty_workspace": self.ws.id, "kitty_window": self.win.id, "kitty_host": "build.example"}
+        self.fake = FakeKitty([{"id": 1, "tabs": [{"id": 2, "title": "w", "windows": [{"id": 5, "user_vars": linked}]}]}])
+
+    def run_action(self, *request: object) -> int:
+        with mock.patch.object(kr, "_run", side_effect=self.fake), \
+                mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+            code = self.program["main"]([json.dumps(list(request))])
+        self.printed = err.getvalue()
+        return code
+
+    def stored(self) -> Workspace:
+        return storage.load(self.ws.id, self.host)
+
+    def zmx_calls(self) -> list[str]:
+        calls = pathlib.Path(self._base.name) / "zmx_calls"
+        return calls.read_text().splitlines() if calls.exists() else []
+
+    def launches(self) -> list[list[str]]:
+        return [c for c in self.fake.calls if c[0] == "launch"]
+
+    def test_a_split_is_recorded_on_the_other_machine_and_opened_beside_its_source(self) -> None:
+        self.assertEqual(self.run_action("New workspace window", "new_window", 5, "vsplit"), 0)
+        tab = self.stored().tabs[0]
+        self.assertEqual(len(tab.windows), 2)
+        new = tab.windows[1]
+        self.assertEqual((new.placement, new.cwd, new.state), ("vsplit", "/tmp", STATE_OPEN))  # the source window's directory
+        (launch,) = self.launches()
+        self.assertEqual(launch[1], "--type=window")
+        self.assertEqual(launch[launch.index("--match") + 1], "window_id:5")
+        self.assertEqual(launch[launch.index("--location") + 1], "vsplit")
+        self.assertIn("kitty_host=build.example", launch)
+        self.assertIn(f"kitty_window={new.id}", launch)
+        self.assertNotIn("--cwd", launch)
+        command, _ = self.host.attach_command(new.id, "/tmp")
+        self.assertEqual(launch[-len(command):], command)
+        self.assertEqual(os.listdir(self._tmp.name), [])  # nothing is kept on this machine
+
+    def test_a_new_tab_is_a_tab_of_its_own_there(self) -> None:
+        self.assertEqual(self.run_action("New workspace window", "new_window", 5, "tab"), 0)
+        ws = self.stored()
+        self.assertEqual([len(t.windows) for t in ws.tabs], [1, 1])
+        (launch,) = self.launches()
+        self.assertEqual(launch[1], "--type=tab")
+        self.assertIn(f"kitty_window={ws.tabs[1].windows[0].id}", launch)
+        self.assertIn("kitty_host=build.example", launch)
+        command, _ = self.host.attach_command(ws.tabs[1].windows[0].id, "/tmp")
+        self.assertEqual(launch[-len(command):], command)
+
+    def test_killing_a_window_ends_its_session_there_and_closes_it(self) -> None:
+        self.assertEqual(self.run_action("Kill window", "kill_window", 5), 0)
+        self.assertEqual(self.stored().tabs, [])
+        self.assertEqual(self.zmx_calls(), [f"kill {self.win.id}"])
+        self.assertEqual(self.fake.calls[-1], ["close-window", "--match", "id:5"])
+
+    def test_renaming_a_tab_is_recorded_there_and_shown_here(self) -> None:
+        self.assertEqual(self.run_action("Rename tab", "rename_tab", 5, "caf\u00e9 \"one\""), 0)
+        self.assertEqual(self.stored().tabs[0].label, "caf\u00e9 \"one\"")
+        self.assertIn(["set-tab-title", "--match", "window_id:5", "caf\u00e9 \"one\""], self.fake.calls)
+
+    def test_renaming_the_workspace_is_recorded_there(self) -> None:
+        self.assertEqual(self.run_action("Rename workspace", "rename_workspace", 5, "billing"), 0)
+        self.assertEqual(self.stored().label, "billing")
+
+    def test_a_closed_window_is_marked_detached_there(self) -> None:
+        ops.set_state(self.ws, self.win.id, STATE_OPEN)
+        storage.save(self.ws, self.host)
+        self.assertEqual(self.run_action("", "mark_closed", self.ws.id, self.win.id, "build.example"), 0)
+        self.assertEqual(self.stored().tabs[0].windows[0].state, STATE_DETACHED)
+        self.assertEqual(self.fake.calls, [])  # it needs nothing from kitty
+
+    def test_a_failure_is_shown_in_kitty_s_error_window_and_printed(self) -> None:
+        self.host.disconnect()
+        self.assertEqual(self.run_action("Kill window", "kill_window", 5), 1)
+        self.assertEqual(self.fake.calls[-1], ["action", "show_error 'Kill window' 'build.example: not connected'"])
+        self.assertIn("Kill window: build.example: not connected", self.printed)
+        self.assertNotIn(["close-window", "--match", "id:5"], self.fake.calls)  # the window is left as it was
+        self.assertEqual(self.logged("LOGIN"), 1)  # it did not log in by itself
+
+    def test_a_failure_without_a_title_is_only_printed(self) -> None:
+        self.host.disconnect()
+        self.assertEqual(self.run_action("", "mark_closed", self.ws.id, self.win.id, "build.example"), 1)
+        self.assertEqual(self.fake.calls, [])
+        self.assertIn("mark_closed: build.example: not connected", self.printed)
+
+    def test_a_request_that_is_not_one_is_printed_and_nothing_is_done(self) -> None:
+        cases = ([], ["{ not json"], ['"new_window"'], ["7"], ['["only a title"]'], ['[7, "kill_window", 5]'],
+                 ['["Kill window", 7, 5]'], ['{"title": "x"}'], ['["Kill window", "format_disk", 5]'])
+        for args in cases:
+            with self.subTest(args=args):
+                with mock.patch.object(kr, "_run", side_effect=self.fake), \
+                        mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+                    self.assertEqual(self.program["main"](list(args)), 1)
+                self.assertIn("not a request", err.getvalue())
+                self.assertEqual(self.fake.calls, [])  # kitty was not touched, and no error window: there is no title to trust
+        self.assertEqual(self.stored(), self.ws)
+
+    def test_a_wrong_number_of_arguments_is_a_failure_that_is_shown(self) -> None:
+        self.assertEqual(self.run_action("Rename tab", "rename_tab", 5), 1)  # no name
+        self.assertEqual(self.fake.calls[-1][0], "action")
+        self.assertIn("Rename tab", self.fake.calls[-1][1])
+        self.assertEqual(self.stored(), self.ws)
+
+    def test_a_key_whose_window_has_closed_since_does_nothing_and_says_so(self) -> None:
+        # The process starts a moment after the key. Treating a window that is gone, or one that
+        # is not of a remote workspace, as a window of this machine would act on the wrong store.
+        local = ops.new_workspace("here")
+        mine = ops.add_window(local, "w", None)
+        storage.save(local)
+        self.fake.ls_state[0]["tabs"][0]["windows"].append({"id": 6, "user_vars": {"kitty_workspace": local.id, "kitty_window": mine.id}})
+        for window in (99, 6, "5", None, 5.0, True):
+            for request in (("Kill window", "kill_window", window), ("New workspace window", "new_window", window, "tab"),
+                            ("Rename tab", "rename_tab", window, "x"), ("Rename workspace", "rename_workspace", window, "x")):
+                with self.subTest(window=window, action=request[1]):
+                    self.fake.calls.clear()
+                    self.assertEqual(self.run_action(*request), 1)
+                    self.assertIn("has closed", self.printed)
+                    self.assertEqual([c[0] for c in self.fake.calls if c[0] != "ls"], ["action"])  # it only said so
+        self.assertEqual(self.stored(), self.ws)
+        self.assertEqual(storage.load(local.id), local)
+        self.assertEqual(self.zmx_calls(), [])
+
+    def test_an_error_window_that_cannot_be_shown_does_not_hide_the_failure(self) -> None:
+        self.host.disconnect()
+        with mock.patch.object(kr, "show_error", side_effect=RuntimeError("no kitty")):
+            self.assertEqual(self.run_action("Kill window", "kill_window", 5), 1)
+        self.assertIn("not connected", self.printed)
+
+    def test_two_actions_at_once_do_not_lose_each_other_s_change(self) -> None:
+        # Each reads the workspace's file, changes it and writes it back. Without the lock both
+        # read before either writes, and the second to write undoes the first. A slow read
+        # makes the overlap certain.
+        import threading
+
+        real_read, real_write, order = hosts.Ssh.read, hosts.Ssh.write, []
+
+        def slow_read(host, name):
+            text = real_read(host, name)
+            order.append("read")
+            time.sleep(0.4)
+            return text
+
+        def noted_write(host, name, text):
+            order.append("write")
+            real_write(host, name, text)
+
+        # One stand-in for kitty, set up here and not in the threads: patching is not safe to do from two threads.
+        with mock.patch.object(hosts.Ssh, "read", slow_read), mock.patch.object(hosts.Ssh, "write", noted_write), \
+                mock.patch.object(kr, "_run", side_effect=self.fake):
+            threads = [threading.Thread(target=actions.new_window, args=(5, "vsplit")) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(order, ["read", "write", "read", "write"])  # one after the other
+        self.assertEqual(len(self.stored().tabs[0].windows), 3)  # the first window and both new ones
+
+    def test_windows_that_close_together_are_all_recorded(self) -> None:
+        # When kitty quits, every window closes at once and the watcher starts one background
+        # process for each. They outlive kitty, and none may undo another's record.
+        import threading
+
+        ws = ops.new_workspace("quit")
+        wins = [ops.add_window(ws, "w", None) for _ in range(4)]
+        storage.save(ws, self.host)
+        failures: list[BaseException] = []
+
+        def record(win_id: str) -> None:
+            try:
+                actions.mark_closed(ws.id, win_id, hosts.Ssh("build.example"))
+            except BaseException as e:  # noqa: BLE001
+                failures.append(e)
+
+        threads = [threading.Thread(target=record, args=(w.id,)) for w in wins]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(failures, [])
+        stored = storage.load(ws.id, self.host)
+        self.assertEqual([w.state for t in stored.tabs for w in t.windows], [STATE_DETACHED] * 4)
+
+    def test_the_lock_is_a_file_beside_the_connection_s_socket_and_is_released_after_a_failure(self) -> None:
+        lock = pathlib.Path(self.host._control_path() + ".lock")
+        with self.assertRaises(ZeroDivisionError):
+            with self.host.exclusive():
+                self.assertTrue(lock.exists())
+                1 / 0
+        with self.host.exclusive():  # would wait for ever if the failure had kept it
+            pass
+        self.assertNotEqual(self.host._control_path() + ".lock", hosts.Ssh("other.example")._control_path() + ".lock")
+        with hosts.LOCAL.exclusive():  # this machine: nothing is held
+            pass
+
+    def test_a_captured_zmx_command_goes_over_the_shared_connection_and_cannot_log_in(self) -> None:
+        argv = self.host.zmx_argv("kill", "win-11111111")
+        dashes = argv.index("--")
+        self.assertIn("-n", argv[:dashes])  # it reads nothing
+        self.assertNotIn("-t", argv[:dashes])  # captured, not a terminal
+        options = [argv[i + 1] for i, word in enumerate(argv[:dashes]) if word == "-o"]
+        self.assertEqual(
+            sorted(options),
+            sorted([f"ControlPath={self.host._control_path()}", "ControlMaster=no", "BatchMode=yes", "ProxyCommand=false"]),
+        )
+        self.assertEqual(len(argv), dashes + 3)
+        done = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+        self.assertEqual((done.returncode, self.zmx_calls()), (0, ["kill win-11111111"]))
+        for bad in ("win-1; id", "$(id)", "a b", ""):
+            with self.assertRaises(ValueError):
+                self.host.zmx_argv("kill", bad)
+
+    def test_a_zmx_that_is_missing_there_does_not_stop_the_window_closing(self) -> None:
+        self.use_config({"zmxPath": {"hosts": {"build.example": "/nonexistent/zmx"}}})
+        self.assertEqual(self.run_action("Kill window", "kill_window", 5), 0)
+        self.assertEqual(self.fake.calls[-1], ["close-window", "--match", "id:5"])
+        self.assertEqual(self.stored().tabs, [])
+
+
+class ControlChannelTests(unittest.TestCase):
+    """How a program that is not in kitty's own process reaches kitty."""
+
+    def run_ls(self, listen_on: str | None) -> dict:
+        env = {} if listen_on is None else {"KITTY_LISTEN_ON": listen_on}
+        with mock.patch.dict(os.environ, env), mock.patch.object(kr.subprocess, "run") as run:
+            if listen_on is None:
+                os.environ.pop("KITTY_LISTEN_ON", None)
+            run.return_value = mock.Mock(returncode=0, stdout="[]", stderr="")
+            kr.ls()
+        return run.call_args[1]
+
+    def test_a_background_process_passes_its_control_channel_on_to_kitten(self) -> None:
+        # kitty hands it an open file and names it fd:<number>; without it `kitten @` cannot reach kitty.
+        self.assertEqual(self.run_ls("fd:17")["pass_fds"], (17,))
+
+    def test_a_window_s_program_passes_nothing_on(self) -> None:
+        for listen_on in (None, "unix:/tmp/kitty-sock", "fd:", "fd:x"):
+            with self.subTest(listen_on=listen_on):
+                self.assertEqual(self.run_ls(listen_on)["pass_fds"], ())
+
+    def test_an_error_message_reaches_kitty_as_one_word_with_dollars_doubled(self) -> None:
+        with mock.patch.object(kr, "_run") as run:
+            kr.show_error("Kill window", "it's \"$HOME\"\nsecond line")
+        (args,) = run.call_args[0]
+        self.assertEqual(args[0], "action")
+        self.assertEqual(len(args), 2)
+        self.assertEqual(shlex.split(args[1]), ["show_error", "Kill window", "it's \"$$HOME\"\nsecond line"])
+
+    def test_kitty_would_expand_a_dollar_in_the_title_or_a_tilde_at_the_start_of_either(self) -> None:
+        # kitty's parser expands $NAME in every word and a ~ at the start of one (checked against
+        # kitty itself outside these tests). A character of no width in front keeps the ~ as it is.
+        with mock.patch.object(kr, "_run") as run:
+            kr.show_error("$HOME ~ title", "~/x is not ~user")
+            kr.show_error("~", "a ~ inside is left alone")
+        first, second = (shlex.split(call[0][0][1]) for call in run.call_args_list)
+        self.assertEqual(first, ["show_error", "$$HOME ~ title", "\u200b~/x is not ~user"])
+        self.assertEqual(second, ["show_error", "\u200b~", "a ~ inside is left alone"])
+
+    def test_in_kitty_is_true_only_inside_the_block(self) -> None:
+        self.assertFalse(kr.in_kitty())
+        with kr.inside_kitty(FakeBoss(FakeKitty([])), None):
+            self.assertTrue(kr.in_kitty())
+        self.assertFalse(kr.in_kitty())
+
+
+class RemoteMenuTests(_SshTest):
+    """The picker: opening a workspace on a remote host, and starting a new one there."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        hosts.add("devbox", "build.example")
+        # The picker (window 8) was started from window 5, an ordinary window.
+        self.fake = FakeKitty([{"id": 1, "tabs": [{"id": 2, "windows": [{"id": 5, "user_vars": {}}, {"id": 8, "user_vars": {}}]}]}])
+
+    def run_menu(self, command: str, ui: "ScriptedUI") -> bool:
+        from workspaces import menu
+
+        with mock.patch.object(kr, "_run", side_effect=self.fake):
+            return menu.run(command, menu.Ctx(anchor=5, self_id=8), ui.as_ui())
+
+    def launches(self) -> list[list[str]]:
+        return [c for c in self.fake.calls if c[0] == "launch"]
+
+    def test_picking_a_workspace_on_a_host_opens_it_and_closes_the_picker(self) -> None:
+        ws = self.remote_workspace("api")
+        ui = ScriptedUI(picks=[(None, 1), (None, 1)])  # the host, then the workspace (row 0 is New workspace)
+        self.assertTrue(self.run_menu("hosts", ui))
+        from workspaces import menu
+
+        self.assertEqual(ui.items[1], ["New workspace on devbox", menu.ws_label(ws)])
+        (launch,) = self.launches()
+        self.assertIn("kitty_host=build.example", launch)
+        self.assertIn(f"kitty_workspace={ws.id}", launch)
+        self.assertEqual(self.fake.calls[-1], ["close-window", "--match", "id:8"])
+        self.assertEqual(ui.said[-1], "opened: api")
+        self.assertEqual(self.logged("LOGIN"), 1)
+        self.assertEqual(os.listdir(self._tmp.name), ["hosts.json"])  # nothing about it is kept here
+
+    def test_a_new_workspace_on_a_host_is_created_there_and_opened(self) -> None:
+        ui = ScriptedUI(picks=[(None, 1), (None, 0)], asks=["api"])
+        self.assertTrue(self.run_menu("hosts", ui))
+        (there,) = storage.list_all(self.host)
+        self.assertEqual(there.label, "api")
+        (launch,) = self.launches()
+        self.assertIn(f"kitty_workspace={there.id}", launch)
+        self.assertIn("kitty_host=build.example", launch)
+        self.assertEqual(os.listdir(self._tmp.name), ["hosts.json"])
+
+    def test_a_host_with_no_workspaces_offers_a_new_one(self) -> None:
+        ui = ScriptedUI(picks=[(None, 1), None])
+        self.assertTrue(self.run_menu("hosts", ui))
+        self.assertEqual(ui.items[1], ["New workspace on devbox"])
+        self.assertEqual((ui.prompts[1], ui.headers[1]), ("devbox> ", None))
+
+    def test_when_zmx_cannot_run_there_nothing_is_created_or_opened(self) -> None:
+        existing = self.remote_workspace("api")
+        before = (self.remote_store / f"{existing.id}.json").read_bytes()
+        config = self.use_config({"zmxPath": {"hosts": {"build.example": "/nonexistent/zmx"}}})
+        for picks in ([(None, 1), (None, 0)], [(None, 1), (None, 1)]):  # a new workspace; the existing one
+            with self.subTest(picks=picks):
+                ui = ScriptedUI(picks=list(picks), asks=["never asked"])
+                self.assertFalse(self.run_menu("hosts", ui))
+                self.assertIn("/nonexistent/zmx is not a program there", ui.said[-1])
+                self.assertIn(str(config), ui.said[-1])
+                self.assertEqual(ui.asks, ["never asked"])  # it failed before asking for a name
+                self.assertEqual(self.launches(), [])
+                self.assertEqual(os.listdir(self.remote_store), [f"{existing.id}.json"])
+                self.assertEqual((self.remote_store / f"{existing.id}.json").read_bytes(), before)
+
+    def test_new_workspace_asks_where_once_a_host_is_saved(self) -> None:
+        ui = ScriptedUI(picks=[(None, 1)], asks=["there"])
+        self.assertTrue(self.run_menu("new_workspace", ui))
+        self.assertEqual(ui.items, [["This machine", "devbox  (build.example)"]])
+        self.assertEqual(ui.prompts, ["where> "])
+        self.assertEqual([w.label for w in storage.list_all(self.host)], ["there"])
+        self.assertEqual(storage.list_all(), [])
+        self.assertIn("kitty_host=build.example", self.launches()[0])
+
+    def test_this_machine_is_the_first_choice_and_contacts_no_host(self) -> None:
+        ui = ScriptedUI(picks=[(None, 0)], asks=["here"])
+        self.assertTrue(self.run_menu("new_workspace", ui))
+        self.assertEqual([w.label for w in storage.list_all()], ["here"])
+        self.assertEqual(self.log.read_text(), "")
+        self.assertFalse([word for word in self.launches()[0] if word.startswith("kitty_host=")])
+
+    def test_new_workspace_from_the_workspace_list_asks_where_too(self) -> None:
+        ui = ScriptedUI(picks=[(None, 0), (None, 1)], asks=["there"])  # New workspace, then the host
+        self.assertTrue(self.run_menu("select", ui))
+        self.assertEqual([w.label for w in storage.list_all(self.host)], ["there"])
+
+    def test_with_two_hosts_saved_the_one_picked_is_the_one_used(self) -> None:
+        hosts.add("another", "other.example")  # listed before devbox
+        for row, address in ((1, "other.example"), (2, "build.example")):
+            with self.subTest(row=row):
+                self.fake.calls.clear()
+                ui = ScriptedUI(picks=[(None, row)], asks=[f"on-{row}"])
+                self.assertTrue(self.run_menu("new_workspace", ui))
+                self.assertEqual(ui.items[0], ["This machine", "another  (other.example)", "devbox  (build.example)"])
+                self.assertIn(f"kitty_host={address}", self.launches()[0])
+
+    def test_with_two_workspaces_on_a_host_the_one_picked_is_the_one_opened(self) -> None:
+        first, second = self.remote_workspace("alpha"), self.remote_workspace("beta")
+        for row, ws in ((1, first), (2, second)):
+            with self.subTest(row=row):
+                self.fake.calls.clear()
+                ui = ScriptedUI(picks=[(None, 1), (None, row)])  # the host, then the workspace
+                self.assertTrue(self.run_menu("hosts", ui))
+                self.assertIn(f"kitty_workspace={ws.id}", self.launches()[0])
+
+    def test_cancelling_where_creates_nothing(self) -> None:
+        self.assertTrue(self.run_menu("new_workspace", ScriptedUI(picks=[None])))
+        self.assertEqual((storage.list_all(), self.log.read_text(), self.launches()), ([], "", []))
+
+    def test_with_no_host_saved_nothing_is_asked_about_where(self) -> None:
+        hosts.remove("devbox")
+        ui = ScriptedUI(picks=[], asks=["here"])  # a where> question would have no scripted answer
+        self.assertTrue(self.run_menu("new_workspace", ui))
+        self.assertEqual([w.label for w in storage.list_all()], ["here"])
+
+    def test_a_damaged_list_of_hosts_does_not_stop_a_workspace_on_this_machine(self) -> None:
+        hosts.LOCAL.write(hosts.HOSTS_FILE, "{ truncated")
+        ui = ScriptedUI(picks=[], asks=["here"])
+        self.assertTrue(self.run_menu("new_workspace", ui))
+        self.assertIn("Remote hosts are not offered: hosts.json", ui.said[0])
+        self.assertEqual([w.label for w in storage.list_all()], ["here"])
+
+    def test_a_cancelled_name_creates_nothing_on_the_host(self) -> None:
+        ui = ScriptedUI(picks=[(None, 1)], asks=[None])
+        self.assertTrue(self.run_menu("new_workspace", ui))
+        self.assertEqual((os.listdir(self.remote_store), self.launches()), ([], []))
+
+
+class SshDeleteTests(_SshTest):
+    """Removing a store file on another machine, through the stand-in ssh and a real shell."""
+
+    def test_it_says_whether_the_file_was_there_under_every_login_shell(self) -> None:
+        self.host.connect()
+        for shell in ("sh", "bash", "zsh", "fish", "dash"):
+            with self.subTest(shell=shell):
+                if not shutil.which(shell):
+                    self.skipTest(f"{shell} is not installed")
+                with mock.patch.dict(os.environ, {"FAKE_SSH_SHELL": shutil.which(shell)}):
+                    self.host.write("ws-00000001.json", "{}\n")
+                    self.host.write("ws-00000002.json", "{}\n")
+                    self.assertIs(self.host.delete("ws-00000001.json"), True)
+                    self.assertEqual(os.listdir(self.remote_store), ["ws-00000002.json"])  # only the one named
+                    self.assertIs(self.host.delete("ws-00000001.json"), False)
+                    self.assertEqual(os.listdir(self.remote_store), ["ws-00000002.json"])
+
+    def test_the_store_is_the_one_in_the_home_directory_there_when_none_is_named(self) -> None:
+        self.host.connect()
+        with mock.patch.dict(os.environ, {"FAKE_SSH_REMOTE_STORE": ""}):
+            self.assertIs(self.host.delete("ws-00000001.json"), False)  # no store directory yet
+            self.host.write("ws-00000001.json", "{}\n")
+            store = pathlib.Path(os.environ["FAKE_SSH_REMOTE_HOME"]) / ".local" / "share" / "kitty-workspaces"
+            self.assertEqual(os.listdir(store), ["ws-00000001.json"])
+            self.assertIs(self.host.delete("ws-00000001.json"), True)
+            self.assertEqual(os.listdir(store), [])
+
+    def test_what_the_login_shell_prints_first_is_not_taken_for_the_answer(self) -> None:
+        self.host.connect()
+        with mock.patch.dict(os.environ, {"FAKE_SSH_BANNER": "file-removed\n"}):
+            self.assertIs(self.host.delete("ws-00000001.json"), False)
+        self.host.write("ws-00000001.json", "{}\n")
+        with mock.patch.dict(os.environ, {"FAKE_SSH_BANNER": "file-absent\n"}):
+            self.assertIs(self.host.delete("ws-00000001.json"), True)
+        self.assertEqual(os.listdir(self.remote_store), [])
+
+    def test_a_name_a_shell_could_misread_is_refused_and_nothing_runs(self) -> None:
+        self.host.connect()
+        before = self.log.read_text()
+        for name in ("a b", "x; id", "$(id)", "../x", "a'b", "*", ""):
+            with self.assertRaises(ValueError):
+                self.host.delete(name)
+        self.assertEqual(self.log.read_text(), before)
+
+    def test_without_a_connection_it_fails_at_once_and_never_logs_in(self) -> None:
+        (self.remote_store / "ws-00000001.json").write_text("{}\n")
+        with self.assertRaises(hosts.HostError) as raised:
+            self.host.delete("ws-00000001.json")
+        self.assertEqual(str(raised.exception), "build.example: not connected")
+        self.assertEqual(self.log.read_text(), "")
+        self.assertEqual(os.listdir(self.remote_store), ["ws-00000001.json"])
+
+    def test_a_reply_that_is_no_answer_is_an_error_not_a_missing_file(self) -> None:
+        self.host.connect()
+        self.host.write("ws-00000001.json", "{}\n")
+        with mock.patch.dict(os.environ, {"FAKE_SSH_SHELL": shutil.which("true")}):  # runs nothing, prints nothing
+            with self.assertRaises(hosts.HostError) as raised:
+                self.host.delete("ws-00000001.json")
+        self.assertEqual(str(raised.exception), "build.example: the reply was not in the expected form")
+
+    @unittest.skipIf(os.geteuid() == 0, "root can remove a file from a read-only directory")
+    def test_a_file_that_cannot_be_removed_is_an_error_and_stays(self) -> None:
+        self.host.connect()
+        self.host.write("ws-00000001.json", "{}\n")
+        self.remote_store.chmod(0o555)
+        try:
+            with self.assertRaises(hosts.HostError) as raised:
+                self.host.delete("ws-00000001.json")
+        finally:
+            self.remote_store.chmod(0o755)
+        self.assertIn("build.example: ", str(raised.exception))
+        self.assertEqual(os.listdir(self.remote_store), ["ws-00000001.json"])
+
+    def test_the_store_deletes_a_workspace_there(self) -> None:
+        ws = self.remote_workspace("api")
+        self.host.connect()
+        self.assertTrue(storage.delete(ws.id, self.host))
+        self.assertEqual(os.listdir(self.remote_store), [])
+        self.assertFalse(storage.delete(ws.id, self.host))
+
+
+class OpenWindowsOfAMachineTests(unittest.TestCase):
+    """kitty_cmd.open_window_map: which of a workspace's stored windows are open in kitty."""
+
+    STATE = [{"id": 1, "tabs": [{"id": 2, "windows": [
+        {"id": 5, "user_vars": {"kitty_workspace": "ws-0000000a", "kitty_window": "win-00000001"}},
+        {"id": 6, "user_vars": {"kitty_workspace": "ws-0000000a", "kitty_window": "win-00000002", "kitty_host": "build.example"}},
+        {"id": 7, "user_vars": {"kitty_workspace": "ws-0000000a", "kitty_window": "win-00000003", "kitty_host": "other.example"}},
+        {"id": 8, "user_vars": {"kitty_workspace": "ws-0000000b", "kitty_window": "win-00000004", "kitty_host": "build.example"}},
+        {"id": 9, "user_vars": {"kitty_workspace": "ws-0000000a", "kitty_window": "win-00000005", "kitty_host": ""}},
+        {"id": 10, "user_vars": {}},
+    ]}]}]
+
+    def test_only_the_windows_of_the_machine_asked_about_count(self) -> None:
+        # A workspace on another machine can carry the same id as one here.
+        self.assertEqual(kc.open_window_map(self.STATE, "ws-0000000a"), {"win-00000001": 5, "win-00000005": 9})
+        self.assertEqual(kc.open_window_map(self.STATE, "ws-0000000a", None), {"win-00000001": 5, "win-00000005": 9})
+        self.assertEqual(kc.open_window_map(self.STATE, "ws-0000000a", "build.example"), {"win-00000002": 6})
+        self.assertEqual(kc.open_window_map(self.STATE, "ws-0000000a", "other.example"), {"win-00000003": 7})
+        self.assertEqual(kc.open_window_map(self.STATE, "ws-0000000b", "build.example"), {"win-00000004": 8})
+        self.assertEqual(kc.open_window_map(self.STATE, "ws-0000000b"), {})
+        self.assertEqual(kc.open_window_map(self.STATE, "ws-0000000a", "nowhere.example"), {})
+
+
+class RemotePickerCommandTests(_SshTest):
+    """The picker's Rename workspace, Kill workspace and Detached windows, for a workspace on a remote host."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        hosts.add("devbox", "build.example")
+        self.remote_program("opt/bin/zmx", f'echo "$*" >> "{self._base.name}/zmx_calls"')
+        here = pathlib.Path(self._base.name) / "zmx-here"  # this machine's zmx: only looked up, never run
+        here.write_text("#!/bin/sh\nexit 0\n")
+        here.chmod(0o755)
+        self.use_config({"zmxPath": {"default": str(here), "hosts": {"build.example": "~/opt/bin/zmx"}}})
+        self.kitty()
+
+    def kitty(self, *windows: dict) -> None:
+        """The stand-in kitty: the picker (window 8) was started from window 5, an ordinary window."""
+        base = [{"id": 5, "user_vars": {}}, {"id": 8, "user_vars": {}}]
+        self.fake = FakeKitty([{"id": 1, "tabs": [{"id": 2, "windows": base + list(windows)}]}])
+
+    def window(self, kitty_id: int, ws: Workspace, win: Window, host: str | None = "build.example") -> dict:
+        linked = {"kitty_workspace": ws.id, "kitty_window": win.id}
+        if host:
+            linked["kitty_host"] = host
+        return {"id": kitty_id, "user_vars": linked}
+
+    def put(self, ws: Workspace) -> Workspace:
+        """Store `ws` on the 'remote' machine as the store writes it, without a connection."""
+        memory = MemoryHost()
+        storage.save(ws, memory)
+        for name, text in memory.files.items():
+            (self.remote_store / name).write_text(text)
+        return ws
+
+    def api(self) -> tuple[Workspace, Window, Window, Window]:
+        """A workspace on the host. `a` and `b` share a tab, `c` has its own; b and c are detached."""
+        ws = ops.new_workspace("api")
+        a = ops.add_window(ws, "editor", "/tmp")
+        b = ops.add_window(ws, "logs", "/tmp", tab_id=ws.tabs[0].id, placement="hsplit")
+        c = ops.add_window(ws, "shell", None)
+        ops.set_state(ws, b.id, STATE_DETACHED)
+        ops.set_state(ws, c.id, STATE_DETACHED)
+        return self.put(ws), a, b, c
+
+    def run_menu(self, command: str, ui: "ScriptedUI") -> bool:
+        from workspaces import menu
+
+        with mock.patch.object(kr, "_run", side_effect=self.fake):
+            return menu.run(command, menu.Ctx(anchor=5, self_id=8), ui.as_ui())
+
+    def there(self, ws: Workspace) -> Workspace | None:
+        """The workspace as the remote store holds it now, read without the connection."""
+        path = self.remote_store / f"{ws.id}.json"
+        return storage._parse(path.name, path.read_text()) if path.exists() else None
+
+    def zmx_calls(self) -> list[str]:
+        calls = pathlib.Path(self._base.name) / "zmx_calls"
+        return calls.read_text().splitlines() if calls.exists() else []
+
+    def closed(self) -> list[str]:
+        return [c[2] for c in self.fake.calls if c[0] == "close-window"]
+
+    def launches(self) -> list[list[str]]:
+        return [c for c in self.fake.calls if c[0] == "launch"]
+
+    HOST, FIRST = (None, 1), (None, 0)  # the host's row in the where> list; the first row of the next list
+
+    # ---- kill
+
+    def test_killing_a_workspace_on_a_host_deletes_it_there_ends_its_sessions_and_closes_its_windows(self) -> None:
+        ws, a, b, c = self.api()
+        storage.save(ws)  # a workspace here that happens to carry the same ids, and is open
+        storage.add_open_id(ws.id)
+        twin = (pathlib.Path(self._tmp.name) / f"{ws.id}.json").read_bytes()
+        self.kitty(self.window(6, ws, a), self.window(7, ws, a, host=None), self.window(9, ws, a, host="other.example"))
+        ui = ScriptedUI(picks=[self.HOST, self.FIRST], confirms=[True])
+        self.assertTrue(self.run_menu("kill_workspace", ui))
+        self.assertEqual(ui.prompts, ["where> ", "kill> "])
+        self.assertEqual(ui.asked, ["Kill 'api' on build.example and end its 3 zmx session(s)?"])
+        self.assertEqual(os.listdir(self.remote_store), [])
+        self.assertEqual(self.zmx_calls(), [f"kill {a.id}", f"kill {b.id}", f"kill {c.id}"])
+        self.assertEqual(self.closed(), ["id:6"])  # not the window of the workspace here, nor of a third machine
+        self.assertEqual((pathlib.Path(self._tmp.name) / f"{ws.id}.json").read_bytes(), twin)
+        self.assertEqual(storage.load_open_ids(), [ws.id])  # this machine's list for startup restore is not touched
+        self.assertEqual(self.logged("LOGIN"), 1)
+
+    def test_a_kill_that_is_not_confirmed_changes_nothing_there(self) -> None:
+        ws, a, b, c = self.api()
+        self.kitty(self.window(6, ws, a))
+        self.assertTrue(self.run_menu("kill_workspace", ScriptedUI(picks=[self.HOST, self.FIRST], confirms=[False])))
+        self.assertEqual((self.there(ws), self.zmx_calls(), self.closed()), (ws, [], []))
+
+    def test_killing_on_this_machine_asks_no_host_and_leaves_a_host_s_workspace_with_the_same_id(self) -> None:
+        ws, a, b, c = self.api()
+        storage.save(ws)
+        storage.add_open_id(ws.id)
+        self.kitty(self.window(6, ws, a, host=None), self.window(7, ws, a))
+        ui = ScriptedUI(picks=[(None, 0), self.FIRST], confirms=[True])
+        with mock.patch.object(actions.subprocess, "run") as zmx:
+            self.assertTrue(self.run_menu("kill_workspace", ui))
+        self.assertEqual(ui.asked, ["Kill 'api' and end its 3 zmx session(s)?"])
+        self.assertEqual([call[0][0] for call in zmx.call_args_list], [hosts.LOCAL.zmx_argv("kill", w.id) for w in (a, b, c)])
+        self.assertEqual(self.closed(), ["id:6"])
+        self.assertEqual((storage.load(ws.id), storage.load_open_ids()), (None, []))
+        self.assertEqual(self.there(ws), ws)
+        self.assertEqual(self.log.read_text(), "")  # no host was logged in to or asked anything
+
+    def test_with_two_workspaces_on_a_host_the_one_picked_is_the_one_killed(self) -> None:
+        first, second = self.put(ops.new_workspace("alpha")), self.put(ops.new_workspace("beta"))
+        self.assertTrue(self.run_menu("kill_workspace", ScriptedUI(picks=[self.HOST, (None, 1)], confirms=[True])))
+        self.assertEqual(os.listdir(self.remote_store), [f"{first.id}.json"])
+
+    # ---- rename
+
+    def test_renaming_a_workspace_on_a_host_is_recorded_there(self) -> None:
+        first, second = self.put(ops.new_workspace("alpha")), self.put(ops.new_workspace("beta"))
+        storage.save(second)  # the one here with the same id keeps its name
+        ui = ScriptedUI(picks=[self.HOST, (None, 1)], asks=["billing"])
+        self.assertTrue(self.run_menu("rename_workspace", ui))
+        self.assertEqual(ui.prompts, ["where> ", "rename> "])
+        self.assertEqual(ui.asked, ["New name for 'beta' on build.example: "])
+        self.assertEqual((self.there(first).label, self.there(second).label, storage.load(second.id).label), ("alpha", "billing", "beta"))
+        self.assertEqual(ui.said[-1], "renamed to billing")
+        self.assertEqual(self.fake.calls, [])  # nothing is asked of kitty
+
+    def test_renaming_on_this_machine_asks_no_host(self) -> None:
+        here = ops.new_workspace("here")
+        storage.save(here)
+        ui = ScriptedUI(picks=[(None, 0), self.FIRST], asks=["there"])
+        self.assertTrue(self.run_menu("rename_workspace", ui))
+        self.assertEqual(ui.asked, ["New name for 'here': "])
+        self.assertEqual((storage.load(here.id).label, self.log.read_text()), ("there", ""))
+
+    # ---- which machine
+
+    def test_cancelling_where_does_nothing_and_contacts_no_host(self) -> None:
+        ws, a, b, c = self.api()
+        for command in ("rename_workspace", "kill_workspace", "detached"):
+            with self.subTest(command=command):
+                ui = ScriptedUI(picks=[None])
+                self.assertTrue(self.run_menu(command, ui))
+                self.assertEqual(ui.items, [["This machine", "devbox  (build.example)"]])
+                self.assertEqual((ui.said, self.fake.calls, self.log.read_text(), self.there(ws)), ([], [], "", ws))
+
+    def test_with_no_host_saved_nothing_is_asked_about_where(self) -> None:
+        hosts.remove("devbox")
+        here = ops.new_workspace("here")
+        ops.add_window(here, "w", None)
+        storage.save(here)
+        for command, ui, prompt in (
+            ("rename_workspace", ScriptedUI(picks=[self.FIRST], asks=[""]), "rename> "),
+            ("kill_workspace", ScriptedUI(picks=[self.FIRST], confirms=[False]), "kill> "),
+            ("detached", ScriptedUI(picks=[None]), "detached> "),
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(self.run_menu(command, ui))
+                self.assertEqual(ui.prompts, [prompt])  # a where> question would have come first
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_a_host_with_nothing_to_show_says_so_and_names_it(self) -> None:
+        for command, said in (
+            ("rename_workspace", "No workspaces on build.example yet."),
+            ("kill_workspace", "No workspaces on build.example yet."),
+            ("detached", "No detached windows on build.example."),
+        ):
+            with self.subTest(command=command):
+                ui = ScriptedUI(picks=[self.HOST])
+                self.assertTrue(self.run_menu(command, ui))
+                self.assertEqual(ui.said[-1], said)
+        self.assertEqual(self.logged("LOGIN"), 1)  # the connection is shared by the commands that follow
+
+    def test_when_zmx_cannot_run_there_it_fails_before_anything_is_listed_or_changed(self) -> None:
+        ws, a, b, c = self.api()
+        config = self.use_config({"zmxPath": {"hosts": {"build.example": "/nonexistent/zmx"}}})
+        for command in ("rename_workspace", "kill_workspace", "detached"):
+            with self.subTest(command=command):
+                ui = ScriptedUI(picks=[self.HOST])
+                self.assertFalse(self.run_menu(command, ui))  # False keeps the picker's tab open
+                self.assertIn("/nonexistent/zmx is not a program there", ui.said[-1])
+                self.assertIn(str(config), ui.said[-1])
+                self.assertEqual((ui.prompts, self.there(ws)), (["where> "], ws))
+
+    def test_a_login_that_fails_is_reported_and_nothing_is_listed(self) -> None:
+        ws, a, b, c = self.api()
+        with mock.patch.dict(os.environ, {"FAKE_SSH_REFUSE": "1"}):
+            for command in ("rename_workspace", "kill_workspace", "detached"):
+                with self.subTest(command=command):
+                    ui = ScriptedUI(picks=[self.HOST])
+                    self.assertFalse(self.run_menu(command, ui))
+                    self.assertEqual(ui.said[-1], "Failed: could not connect to build.example")
+                    self.assertEqual(ui.prompts, ["where> "])
+
+    def test_with_two_hosts_saved_the_one_picked_is_the_one_used(self) -> None:
+        hosts.add("another", "other.example")  # listed before devbox
+        ui = ScriptedUI(picks=[(None, 2)])
+        self.assertTrue(self.run_menu("kill_workspace", ui))
+        self.assertEqual(ui.items[0], ["This machine", "another  (other.example)", "devbox  (build.example)"])
+        self.assertEqual(ui.said[-1], "No workspaces on build.example yet.")
+
+    # ---- detached windows
+
+    def test_the_detached_list_of_a_host_shows_its_stored_windows_that_are_not_open_here(self) -> None:
+        ws, a, b, c = self.api()
+        closed = ops.new_workspace("zeta")
+        z = ops.add_window(closed, "w", None)
+        self.put(closed)
+        here = ops.new_workspace("here")  # a workspace of this machine is not in a host's list
+        ops.set_state(here, ops.add_window(here, "w", None).id, STATE_DETACHED)
+        storage.save(here)
+        # `a` is open here. A window of this machine with zeta's ids does not make zeta open.
+        self.kitty(self.window(6, ws, a), self.window(7, closed, z, host=None))
+        ui = ScriptedUI(picks=[self.HOST, None])
+        self.assertTrue(self.run_menu("detached", ui))
+        self.assertEqual(ui.prompts, ["where> ", "detached> "])
+        self.assertEqual(ui.items[1], [f"api / editor / {b.id}", f"api / shell / {c.id}", f"zeta / w / {z.id}  [workspace closed]"])
+
+    def test_the_detached_list_of_a_host_names_a_file_there_that_cannot_be_read(self) -> None:
+        ws, a, b, c = self.api()
+        (self.remote_store / "ws-0000000d.json").write_text("{ truncated")
+        ui = ScriptedUI(picks=[self.HOST, None])
+        self.assertTrue(self.run_menu("detached", ui))
+        self.assertTrue(ui.headers[1].startswith("skipped ws-0000000d.json: "), ui.headers)
+        self.assertEqual(len(ui.items[1]), 3)
+
+    def test_enter_on_a_closed_workspace_of_this_machine_says_to_select_it(self) -> None:
+        here = ops.new_workspace("here")
+        ops.set_state(here, ops.add_window(here, "w", None).id, STATE_DETACHED)
+        storage.save(here)
+        ui = ScriptedUI(picks=[(None, 0), self.FIRST])
+        self.assertTrue(self.run_menu("detached", ui))
+        self.assertEqual(ui.said[-1], "'here' isn't open. Select it first, then reattach.")
+
+    def test_the_detached_list_of_this_machine_ignores_the_windows_of_a_host(self) -> None:
+        ws, a, b, c = self.api()
+        storage.save(ws)
+        self.kitty(self.window(6, ws, a), self.window(7, ws, b), self.window(9, ws, c))  # all three are open, on the host
+        ui = ScriptedUI(picks=[(None, 0), None])
+        self.assertTrue(self.run_menu("detached", ui))
+        self.assertEqual(ui.items[1], [f"api / editor / {w.id}  [workspace closed]" for w in (a, b)] + [f"api / shell / {c.id}  [workspace closed]"])
+        self.assertEqual(self.log.read_text(), "")
+
+    def test_enter_reattaches_a_window_of_a_host_beside_its_open_sibling(self) -> None:
+        ws, a, b, c = self.api()
+        self.kitty(self.window(6, ws, a), self.window(7, ws, a, host=None))
+        ui = ScriptedUI(picks=[self.HOST, self.FIRST])
+        self.assertTrue(self.run_menu("detached", ui))
+        (launch,) = self.launches()
+        self.assertEqual(launch[1], "--type=window")
+        self.assertEqual(launch[launch.index("--match") + 1], "window_id:6")  # not the window of this machine
+        self.assertEqual(launch[launch.index("--location") + 1], "hsplit")
+        variables = [launch[i + 1] for i, word in enumerate(launch) if word == "--var"]
+        self.assertEqual(sorted(variables), sorted([f"kitty_workspace={ws.id}", f"kitty_window={b.id}", "kitty_host=build.example"]))
+        self.assertNotIn("--cwd", launch)
+        command, _ = self.host.attach_command(b.id, "/tmp")
+        self.assertEqual(launch[-len(command):], command)
+        states = {w.id: w.state for t in self.there(ws).tabs for w in t.windows}
+        self.assertEqual(states, {a.id: STATE_OPEN, b.id: STATE_OPEN, c.id: STATE_DETACHED})
+        self.assertEqual(ui.said[-1], "reattached into api")
+        self.assertEqual(os.listdir(self._tmp.name), ["hosts.json"])  # nothing about it is kept here
+
+    def test_a_window_whose_tab_is_not_open_is_reattached_as_a_tab(self) -> None:
+        ws, a, b, c = self.api()
+        self.kitty(self.window(6, ws, a))
+        self.assertTrue(self.run_menu("detached", ScriptedUI(picks=[self.HOST, (None, 1)])))
+        (launch,) = self.launches()
+        self.assertEqual((launch[1], launch[launch.index("--match") + 1], launch[launch.index("--tab-title") + 1]), ("--type=tab", "window_id:6", "shell"))
+        self.assertIn(f"kitty_window={c.id}", launch)
+        self.assertIn("kitty_host=build.example", launch)
+
+    def test_enter_on_a_workspace_that_is_not_open_says_where_to_open_it(self) -> None:
+        ws, a, b, c = self.api()
+        self.kitty(self.window(7, ws, a, host=None))  # open on this machine only: the host's one is not
+        ui = ScriptedUI(picks=[self.HOST, self.FIRST])
+        self.assertTrue(self.run_menu("detached", ui))
+        self.assertEqual(ui.said[-1], "'api' isn't open. Open it from Remote hosts first, then reattach.")
+        self.assertEqual((self.launches(), self.there(ws)), ([], ws))
+
+    def test_ctrl_x_prunes_a_window_of_a_host_after_asking(self) -> None:
+        ws, a, b, c = self.api()
+        self.kitty(self.window(6, ws, a))
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed):
+                ui = ScriptedUI(picks=[self.HOST, ("ctrl-x", 1)], confirms=[confirmed])
+                self.assertTrue(self.run_menu("detached", ui))
+                self.assertEqual(ui.asked, [f"End the zmx session for {c.id} on build.example?"])
+                left = [w.id for t in self.there(ws).tabs for w in t.windows]
+                self.assertEqual((left, self.zmx_calls()), ([a.id, b.id], [f"kill {c.id}"]) if confirmed else ([a.id, b.id, c.id], []))
+        self.assertEqual(ui.said[-1], "pruned")
+        self.assertEqual(self.closed(), [])
+
+    def test_f3_prunes_every_detached_window_of_a_host_after_asking(self) -> None:
+        ws, a, b, c = self.api()
+        storage.save(ws)
+        twin = (pathlib.Path(self._tmp.name) / f"{ws.id}.json").read_bytes()
+        self.kitty(self.window(6, ws, a))
+        ui = ScriptedUI(picks=[self.HOST, ("f3", 0)], confirms=[True])
+        self.assertTrue(self.run_menu("detached", ui))
+        self.assertEqual(ui.asked, ["End the zmx sessions of all 2 detached window(s) on build.example?"])
+        self.assertEqual([w.id for t in self.there(ws).tabs for w in t.windows], [a.id])
+        self.assertEqual(self.zmx_calls(), [f"kill {b.id}", f"kill {c.id}"])
+        self.assertEqual(ui.said[-1], "pruned 2 of 2")
+        self.assertEqual((pathlib.Path(self._tmp.name) / f"{ws.id}.json").read_bytes(), twin)
+
+    def test_the_detached_list_asks_the_host_once_for_its_workspaces(self) -> None:
+        self.api()
+        self.assertTrue(self.run_menu("detached", ScriptedUI(picks=[self.HOST, None])))
+        # The login, the zmx check, and one read of every workspace file. A question to another machine is slow.
+        self.assertEqual(self.logged("RUN"), 3)
+
+    def test_when_some_windows_cannot_be_pruned_the_picker_says_which_and_stays_open(self) -> None:
+        ws, a, b, c = self.api()
+        storage.save(ws)  # the same windows are detached on this machine too
+        real = actions.prune_window
+
+        def prune(ws_id, win_id, host):
+            if win_id == b.id:
+                raise hosts.HostError("build.example: not connected")
+            real(ws_id, win_id, host)
+
+        self.kitty(self.window(6, ws, a), self.window(7, ws, a, host=None))  # `a` is open, of both machines
+        for row, on in ((0, ""), (1, " on build.example")):  # this machine, then the host
+            with self.subTest(row=row):
+                ui = ScriptedUI(picks=[(None, row), ("f3", 0)], confirms=[True])
+                with mock.patch.object(actions, "prune_window", prune), mock.patch.object(actions, "_kill_zmx") as kill:
+                    self.assertFalse(self.run_menu("detached", ui))  # False keeps the picker's tab open
+                self.assertEqual(ui.asked, [f"End the zmx sessions of all 2 detached window(s){on}?"])
+                self.assertEqual(
+                    ui.said[-3:],
+                    ["pruned 1 of 2", f"  failed {b.id}: build.example: not connected", "Failed: 1 of 2 could not be pruned"],
+                )
+                # The window after the one that failed was still pruned, on the machine asked about.
+                ((win_id, machine),) = [call[0] for call in kill.call_args_list]
+                self.assertEqual((win_id, machine.address), (c.id, "build.example" if row else None))
+        self.assertEqual([w.id for t in storage.load(ws.id).tabs for w in t.windows], [a.id, b.id])
+        self.assertEqual([w.id for t in self.there(ws).tabs for w in t.windows], [a.id, b.id])
+
+    def test_pruning_refuses_a_window_that_is_open_on_that_machine_only(self) -> None:
+        ws, a, b, c = self.api()
+        self.host.connect()
+        self.kitty(self.window(6, ws, a), self.window(7, ws, b, host=None))
+        with mock.patch.object(kr, "_run", side_effect=self.fake):
+            with self.assertRaises(RuntimeError) as raised:
+                actions.prune_window(ws.id, a.id, self.host)
+            self.assertEqual(str(raised.exception), "that window is open; close it first")
+            actions.prune_window(ws.id, b.id, self.host)  # open in a workspace of this machine: another window
+        self.assertEqual(([w.id for t in self.there(ws).tabs for w in t.windows], self.zmx_calls()), ([a.id, c.id], [f"kill {b.id}"]))
+
+    def test_reattaching_refuses_what_is_open_or_not_open_on_that_machine(self) -> None:
+        ws, a, b, c = self.api()
+        self.host.connect()
+        self.kitty(self.window(6, ws, a), self.window(7, ws, b, host=None))
+        with mock.patch.object(kr, "_run", side_effect=self.fake):
+            with self.assertRaises(RuntimeError) as raised:
+                kr.reattach_window(ws.id, a.id, self.host)
+            self.assertEqual(str(raised.exception), "that window is already open")
+            with self.assertRaises(RuntimeError) as raised:
+                kr.reattach_window(ws.id, c.id, hosts.Ssh("other.example"))  # nothing of that machine is open
+            self.assertIn("isn't open", str(raised.exception))
+        self.assertEqual((self.launches(), self.there(ws)), ([], ws))
+
+    def test_without_a_connection_nothing_is_killed_pruned_or_reattached_and_nothing_logs_in(self) -> None:
+        ws, a, b, c = self.api()
+        self.kitty(self.window(6, ws, a))
+        with mock.patch.object(kr, "_run", side_effect=self.fake):
+            for act in (lambda: actions.kill_workspace(ws.id, 5, self.host), lambda: actions.prune_window(ws.id, b.id, self.host),
+                        lambda: kr.reattach_window(ws.id, b.id, self.host), lambda: actions.detached_windows(kr.ls(), self.host)):
+                with self.assertRaises(hosts.HostError) as raised:
+                    act()
+                self.assertEqual(str(raised.exception), "build.example: not connected")
+        self.assertEqual((self.there(ws), self.closed(), self.launches(), self.log.read_text()), (ws, [], [], ""))
+
+    def test_changes_to_a_host_s_store_are_made_holding_its_lock(self) -> None:
+        import contextlib
+
+        ws, a, b, c = self.api()
+        self.host.connect()
+        self.kitty(self.window(6, ws, a))
+        real, held, inside, outside = hosts.Ssh.exclusive, [0], [], []
+
+        @contextlib.contextmanager
+        def noted(host):
+            with real(host):
+                held[0] += 1
+                try:
+                    yield
+                finally:
+                    held[0] -= 1
+
+        def checked(method, what):
+            def run(host, *args):
+                (inside if held[0] else outside).append(what)
+                return method(host, *args)
+            return run
+
+        with mock.patch.object(hosts.Ssh, "exclusive", noted), mock.patch.object(kr, "_run", side_effect=self.fake), \
+                mock.patch.object(hosts.Ssh, "write", checked(hosts.Ssh.write, "write")), \
+                mock.patch.object(hosts.Ssh, "delete", checked(hosts.Ssh.delete, "delete")):
+            actions.prune_window(ws.id, c.id, self.host)
+            kr.reattach_window(ws.id, b.id, self.host)
+            actions.kill_workspace(ws.id, 5, self.host)
+        self.assertEqual((inside, outside), (["write", "write", "delete"], []))
+
+
+class LostConnectionTests(_SshTest):
+    """A connection that is lost: the keepalive, what a window of a remote workspace does, and the picker's way back."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        base = pathlib.Path(self._base.name)
+        self.calls, self.drop, self.refuse, self.silent = base / "zmx_calls", base / "drop", base / "refuse", base / "silent"
+        # A stand-in zmx on the "other machine". With the file `drop`, the connection is lost
+        # while it runs: the shared connection's socket goes and ssh ends with 255. With
+        # `refuse`, ssh ends with 255 and the connection stays open.
+        self.remote_program(
+            "opt/bin/zmx",
+            f'echo "$*" >> "{self.calls}"\n'
+            f'if [ -e "{self.drop}" ]; then rm "{self.drop}" "{self.host._control_path()}"; exit 255; fi\n'
+            f'if [ -e "{self.refuse}" ]; then rm "{self.refuse}"; exit 255; fi\n'
+            "exit 0",
+        )
+        self.use_config({"zmxPath": {"hosts": {"build.example": "~/opt/bin/zmx"}}})
+        for name, value in (("WINDOW_POLL_SECONDS", 0.1), ("ANSWER_TIMEOUT", 0.3)):
+            patched = mock.patch.object(hosts, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+        silent = mock.patch.dict(os.environ, {"FAKE_SSH_SILENT": str(self.silent)})
+        silent.start()
+        self.addCleanup(silent.stop)
+
+    # ---- helpers
+
+    def attaches(self) -> list[str]:
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def window(self, stdin: int = subprocess.DEVNULL) -> subprocess.Popen:
+        """Start what a kitty window of the remote workspace runs."""
+        argv, _ = self.host.attach_command("win-11111111", None)
+        process = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        process.seen = b""
+
+        def end() -> None:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            process.stdout.close()
+
+        self.addCleanup(end)
+        return process
+
+    def until(self, process: subprocess.Popen, text: str) -> None:
+        """Read what the window prints until `text` has appeared."""
+        import select
+
+        deadline = time.monotonic() + 15
+        while text.encode() not in process.seen and time.monotonic() < deadline:
+            if select.select([process.stdout], [], [], 0.1)[0]:
+                chunk = os.read(process.stdout.fileno(), 4096)
+                if not chunk:
+                    break
+                process.seen += chunk
+        self.assertIn(text.encode(), process.seen)
+
+    def finish(self, process: subprocess.Popen) -> tuple[int, str]:
+        """Wait for the window's command to end: (its status, everything it printed)."""
+        rest, _ = process.communicate(timeout=15)
+        return process.returncode, (process.seen + rest).decode()
+
+    def login_options(self) -> list[str]:
+        with mock.patch.object(hosts, "_run_as_terminal_job") as job, mock.patch.object(hosts.Ssh, "connected", return_value=True):
+            self.host.connect()
+        (argv,) = job.call_args[0]
+        return [argv[i + 1] for i, word in enumerate(argv) if word == "-o"]
+
+    def run_menu(self, command: str, ui: "ScriptedUI") -> bool:
+        from workspaces import menu
+
+        with mock.patch.object(kr, "_run", side_effect=FakeKitty([{"id": 1, "tabs": [{"id": 2, "windows": [{"id": 5, "user_vars": {}}]}]}])):
+            return menu.run(command, menu.Ctx(anchor=5, self_id=8), ui.as_ui())
+
+    GONE = "The connection to build.example is gone. The session keeps running on that machine."
+    LAST_LINE = "ctrl+c closes this window."
+
+    # ---- the keepalive on the shared connection
+
+    def test_the_login_sets_a_keepalive_when_the_user_s_ssh_config_sets_none(self) -> None:
+        self.assertEqual(self.login_options()[-2:], ["ServerAliveInterval=30", "ServerAliveCountMax=4"])
+        self.assertEqual(self.log.read_text(), "")  # asking ssh for its settings contacted nothing
+
+    def test_asking_ssh_for_its_settings_reads_nothing_and_connects_to_nothing(self) -> None:
+        asked = []
+
+        def run(argv, **how):
+            asked.append((argv, how))
+            return subprocess.CompletedProcess(argv, 0, stdout="serveraliveinterval 0\n", stderr="")
+
+        with mock.patch.object(hosts.subprocess, "run", side_effect=run):
+            self.assertEqual(len(self.host._keepalive()), 4)
+        self.assertEqual(
+            asked,
+            [([hosts.ssh_bin(), "-G", "--", "build.example"], {"stdin": subprocess.DEVNULL, "capture_output": True, "text": True, "timeout": 5})],
+        )
+
+    def test_the_user_s_own_keepalive_is_left_alone(self) -> None:
+        with mock.patch.dict(os.environ, {"FAKE_SSH_SETTINGS": "user me\nserveraliveinterval 60\nserveralivecountmax 3\n"}):
+            options = self.login_options()
+        self.assertEqual([o.split("=")[0] for o in options], ["ControlPath", "ControlMaster", "ControlPersist"])
+
+    def test_when_ssh_cannot_say_what_its_settings_are_the_keepalive_is_set(self) -> None:
+        for env in (
+            {"FAKE_SSH_SETTINGS": "serveraliveinterval 60\n", "FAKE_SSH_SETTINGS_STATUS": "255"},
+            {"FAKE_SSH_SETTINGS": ""},
+            {"FAKE_SSH_SETTINGS": "words\n\n   \nserveraliveinterval\n"},
+        ):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.assertEqual(self.login_options()[-2:], ["ServerAliveInterval=30", "ServerAliveCountMax=4"])
+        for failure in (subprocess.TimeoutExpired("ssh", 5), FileNotFoundError("ssh")):
+            with self.subTest(failure=failure), mock.patch.object(hosts.subprocess, "run", side_effect=failure):
+                self.assertEqual(self.login_options()[-2:], ["ServerAliveInterval=30", "ServerAliveCountMax=4"])
+
+    # ---- a window of a remote workspace
+
+    def test_what_a_window_runs_is_this_machine_s_sh_around_the_ssh_that_attaches(self) -> None:
+        argv, start_in = self.host.attach_command("win-11111111", "/some/where")
+        self.assertIsNone(start_in)
+        self.assertEqual((argv[:2], argv[3]), (["/bin/sh", "-c"], "sh"))
+        self.assertEqual(argv[4:], self.host._attach_argv("win-11111111", "/some/where"))
+        # The only other program it starts asks the local ssh whether the shared connection is open.
+        self.assertIn(shlex.join(self.host._ssh("-O", "check")) + " > /dev/null 2>&1", argv[2])
+        self.assertEqual(argv[2].count(hosts.ssh_bin()), 2)
+
+    def test_when_the_shell_there_is_left_the_window_ends_and_says_nothing(self) -> None:
+        self.host.connect()
+        code, printed = self.finish(self.window())
+        self.assertEqual((code, printed, self.attaches()), (0, "", ["attach win-11111111"]))
+
+    def test_a_zmx_that_is_missing_there_ends_the_window_at_once(self) -> None:
+        self.use_config({"zmxPath": {"hosts": {"build.example": "/nonexistent/zmx"}}})
+        self.host.connect()
+        code, printed = self.finish(self.window())
+        self.assertEqual(code, 127)
+        self.assertNotIn("[workspaces]", printed)
+
+    def test_when_the_connection_is_lost_the_window_waits_and_attaches_again_once_it_is_back(self) -> None:
+        for shell in ("sh", "bash", "dash"):
+            with self.subTest(shell=shell):
+                if not shutil.which(shell):
+                    self.skipTest(f"{shell} is not installed")
+                self.calls.unlink(missing_ok=True)
+                with mock.patch.object(hosts, "LOCAL_SH", shutil.which(shell)):
+                    self.host.connect()
+                    logins = self.logged("LOGIN")
+                    self.drop.touch()
+                    window = self.window()
+                    self.until(window, self.LAST_LINE)
+                    time.sleep(0.5)  # it looks for the connection several times meanwhile
+                    # It waits: it has not ended, has not tried again, and has not logged in.
+                    self.assertEqual((window.poll(), self.attaches(), self.logged("LOGIN")), (None, ["attach win-11111111"], logins))
+                    self.host.connect()
+                    code, printed = self.finish(window)
+                self.assertEqual((code, self.attaches()), (0, ["attach win-11111111"] * 2))
+                self.assertIn(self.GONE, printed)
+                self.assertIn("Connect again from the picker's Remote hosts, and this window attaches to it again.", printed)
+                self.assertEqual(printed.count("[workspaces]"), 1)
+                self.host.disconnect()
+
+    def test_with_no_connection_when_the_window_starts_it_waits_too(self) -> None:
+        window = self.window()
+        self.until(window, self.LAST_LINE)
+        self.assertEqual((self.attaches(), self.log.read_text()), ([], ""))  # nothing ran there, and nothing logged in
+        self.host.connect()
+        self.assertEqual(self.finish(window)[0], 0)
+        self.assertEqual(self.attaches(), ["attach win-11111111"])
+
+    def test_the_terminal_is_put_back_to_plain_keys_before_the_message(self) -> None:
+        # A program in the session may have asked for other key codes, the mouse or the second
+        # screen, and it never got to undo that. ctrl+c must reach the window that waits.
+        window = self.window()
+        self.until(window, self.LAST_LINE)
+        reset = "\x1b[?1049l\x1b[=0u\x1b[?1000;1002;1003;1006;1004;2004l\x1b[?25h\x1b[0m"
+        self.assertTrue(window.seen.decode().startswith(reset + "\n[workspaces] " + self.GONE), window.seen)
+
+    def test_an_ssh_that_fails_at_once_on_an_open_connection_is_shown_and_tried_again_on_enter(self) -> None:
+        self.host.connect()
+        self.refuse.touch()
+        code, printed = self.finish(self.window())  # nothing to read: nobody is there to press Enter
+        self.assertEqual((code, self.attaches()), (255, ["attach win-11111111"]))
+        self.assertIn("ssh ended at once with an error, though the connection to build.example is open.", printed)
+        self.assertNotIn("is gone", printed)
+
+        # Enter; and Enter after a backslash, which must not be read as a line that goes on.
+        for typed in (b"\n", b"a\\\n"):
+            with self.subTest(typed=typed):
+                before = len(self.attaches())
+                self.refuse.touch()
+                read, write = os.pipe()
+                self.addCleanup(os.close, read)
+                self.addCleanup(os.close, write)
+                window = self.window(stdin=read)
+                self.until(window, "Enter tries again. ctrl+c closes this window.")
+                time.sleep(0.3)
+                self.assertEqual((window.poll(), len(self.attaches())), (None, before + 1))  # it waits for the key
+                os.write(write, typed)
+                self.assertEqual(self.finish(window)[0], 0)
+                self.assertEqual(len(self.attaches()), before + 2)
+
+    def test_an_ssh_that_had_run_for_a_while_is_started_again_without_asking(self) -> None:
+        # The connection was lost, and by the time the window looks it is open again: the
+        # picker has replaced it.
+        self.host.connect()
+        self.refuse.touch()
+        with mock.patch.object(hosts, "WINDOW_AT_ONCE_SECONDS", 0):
+            code, printed = self.finish(self.window())
+        self.assertEqual((code, self.attaches()), (0, ["attach win-11111111"] * 2))
+        self.assertNotIn("[workspaces]", printed)
+
+    def on_a_terminal(self, env: dict | None = None) -> tuple[subprocess.Popen, int, int]:
+        """Start what a window runs on a terminal of its own, and wait until it says that the connection is gone.
+
+        Returns the process, the side of the terminal a person types on, and the side the window reads.
+        """
+        import pty
+        import select
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        argv, _ = self.host.attach_command("win-11111111", None)
+        process = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=env)
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait()))
+        shown, deadline = b"", time.monotonic() + 15
+        while self.LAST_LINE.encode() not in shown and time.monotonic() < deadline:
+            if select.select([master], [], [], 0.1)[0]:
+                shown += os.read(master, 4096)
+        self.assertIn(self.LAST_LINE.encode(), shown)
+        return process, master, slave
+
+    def test_keys_typed_while_the_window_waited_are_dropped(self) -> None:
+        # They were not meant for the shell on the host, and would be typed into it on attaching.
+        import fcntl
+        import struct
+        import termios
+
+        def waiting(fd: int) -> int:
+            return struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0\0\0\0"))[0]
+
+        process, master, slave = self.on_a_terminal()
+        os.write(master, b"typed while waiting\n")
+        time.sleep(0.3)
+        self.assertGreater(waiting(slave), 0)  # the line is there to be read
+        self.host.connect()
+        self.assertEqual(process.wait(15), 0)
+        self.assertEqual(self.attaches(), ["attach win-11111111"])
+        self.assertEqual(waiting(slave), 0)
+
+    def test_a_terminal_that_cannot_be_told_to_hand_over_its_keys_does_not_keep_the_window_from_attaching(self) -> None:
+        # Reading what was typed would then wait for a whole line, with nobody there to type one.
+        tools = pathlib.Path(self._base.name) / "tools"
+        tools.mkdir()
+        (tools / "stty").write_text(f'#!/bin/sh\ncase "$1" in -icanon) exit 1 ;; esac\nexec {shutil.which("stty")} "$@"\n')
+        (tools / "stty").chmod(0o755)
+        process, _, _ = self.on_a_terminal(env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"})
+        self.host.connect()
+        self.assertEqual(process.wait(15), 0)
+        self.assertEqual(self.attaches(), ["attach win-11111111"])
+
+    # ---- a connection that is open and silent
+
+    def test_a_host_that_answers_one_that_stays_silent_and_one_that_is_not_connected(self) -> None:
+        self.host.connect()
+        self.assertIs(self.host.answers(), True)
+        self.silent.touch()
+        started = time.monotonic()
+        self.assertIs(self.host.answers(), False)
+        self.assertLess(time.monotonic() - started, 2)  # the short wait, not the one for a command
+        self.assertTrue(self.host.connected())  # ssh still calls the connection open
+        self.host.disconnect()
+        with self.assertRaises(hosts.HostError) as raised:
+            self.host.answers()
+        self.assertEqual(str(raised.exception), "build.example: not connected")
+
+    def test_no_answer_to_a_command_says_how_to_get_the_connection_back(self) -> None:
+        with mock.patch.object(hosts.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 15)):
+            with self.assertRaises(hosts.NoAnswer) as raised:
+                storage.scan(self.host)
+        self.assertEqual(
+            str(raised.exception),
+            "build.example: no answer after 15 seconds. If its connection has gone, connect again from the picker's Remote hosts.",
+        )
+        self.assertIsInstance(raised.exception, hosts.HostError)
+
+    CONNECTING = "Connecting to build.example. Your security key may ask for a touch. ctrl+c gives up."
+
+    def test_the_picker_asks_before_it_replaces_a_connection_that_does_not_answer(self) -> None:
+        hosts.add("devbox", "build.example")
+        self.remote_workspace("api")
+        self.host.connect()
+        self.silent.touch()
+        ui = ScriptedUI(picks=[(None, 1), None], confirms=[True])
+        self.assertTrue(self.run_menu("hosts", ui))
+        self.assertEqual(
+            ui.asked, [f"build.example has not answered for {hosts.ANSWER_TIMEOUT:.0f} seconds. Close its connection and log in again?"]
+        )
+        self.assertEqual((ui.said, self.logged("LOGIN")), ([self.CONNECTING], 2))
+        self.assertEqual(len(ui.items[1]), 2)  # the host's workspaces, read over the new connection
+
+    def test_declining_leaves_the_connection_as_it_is_and_the_picker_open(self) -> None:
+        # A host that is only slow has a connection that works, with windows on it.
+        hosts.add("devbox", "build.example")
+        self.host.connect()
+        self.silent.touch()
+        ui = ScriptedUI(picks=[(None, 1)], confirms=[False])
+        self.assertFalse(self.run_menu("hosts", ui))  # False keeps the picker's tab open
+        self.assertEqual(ui.said, ["Failed: build.example: no answer. Its connection was left open."])
+        self.assertEqual((self.logged("LOGIN"), self.host.connected()), (1, True))
+
+    def test_every_picker_command_for_a_host_asks_about_a_connection_that_does_not_answer(self) -> None:
+        hosts.add("devbox", "build.example")
+        for command in ("new_workspace", "rename_workspace", "kill_workspace", "detached"):
+            with self.subTest(command=command):
+                self.host.connect()
+                logins = self.logged("LOGIN")
+                self.silent.touch()
+                ui = ScriptedUI(picks=[(None, 1)], asks=[None], confirms=[True])
+                self.assertTrue(self.run_menu(command, ui))
+                self.assertIn("has not answered", ui.asked[0])
+                self.assertEqual(self.logged("LOGIN"), logins + 1)
+                self.host.disconnect()
+
+    def test_a_connection_that_ended_just_now_is_logged_in_to_again_without_a_question(self) -> None:
+        # Between "is it open" and "does the host answer", ssh closed it: its keepalive gave up, or it was idle too long.
+        hosts.add("devbox", "build.example")
+        self.host.connect()
+
+        def ended(host: hosts.Ssh) -> bool:
+            host.disconnect()
+            raise hosts.HostError("build.example: not connected")
+
+        ui = ScriptedUI(picks=[(None, 1), None])
+        with mock.patch.object(hosts.Ssh, "answers", ended):
+            self.assertTrue(self.run_menu("hosts", ui))
+        self.assertEqual((ui.asked, ui.said, self.logged("LOGIN")), ([], [self.CONNECTING], 2))
+
+    def test_another_failure_on_an_open_connection_is_reported_and_nothing_logs_in(self) -> None:
+        hosts.add("devbox", "build.example")
+        self.host.connect()
+        refused = hosts.HostError("build.example: the host allows no more sessions on one connection (MaxSessions in its sshd_config)")
+        ui = ScriptedUI(picks=[(None, 1)])
+        with mock.patch.object(hosts.Ssh, "answers", side_effect=refused):
+            self.assertFalse(self.run_menu("hosts", ui))
+        self.assertEqual(ui.said, [f"Failed: {refused}"])
+        self.assertEqual((self.logged("LOGIN"), self.host.connected()), (1, True))
+
+    def test_a_connection_that_answers_is_kept_and_asked_once(self) -> None:
+        hosts.add("devbox", "build.example")
+        self.host.connect()
+        runs = self.logged("RUN")
+        ui = ScriptedUI(picks=[(None, 1), None])
+        self.assertTrue(self.run_menu("hosts", ui))
+        self.assertEqual((ui.said, self.logged("LOGIN")), ([], 1))
+        self.assertEqual(self.logged("RUN"), runs + 2)  # the question whether it answers, and the list
+
+
+class RemoteSelfTestTests(_SshTest):
+    """The self-test's offer to test a remote host too: which hosts it tests, and that it never logs in."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.selftest = load_kitten("workspace_selftest.py")
+
+    def offer(self, answers: list[str]) -> tuple[list[tuple[str, str]], list[str], str]:
+        """Run the offer with scripted answers: (the hosts chosen, the questions asked, what was printed)."""
+        import contextlib
+
+        asked: list[str] = []
+
+        def ask(question: str) -> str:
+            asked.append(question)
+            return answers.pop(0)
+
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            chosen = self.selftest["remote_hosts"](ask)
+        return [(label, machine.address) for label, machine in chosen], asked, printed.getvalue()
+
+    QUESTION = "\nAlso test the remote host 'devbox' (build.example)? It makes a throwaway workspace there and removes it. [y/N] "
+
+    def test_with_no_host_saved_nothing_is_asked_or_said(self) -> None:
+        self.assertEqual(self.offer([]), ([], [], ""))
+
+    def test_a_host_that_is_not_connected_is_named_and_neither_asked_about_nor_logged_in_to(self) -> None:
+        hosts.add("devbox", "build.example")
+        chosen, asked, printed = self.offer([])
+        self.assertEqual((chosen, asked), ([], []))
+        self.assertEqual(
+            printed,
+            "\nRemote host 'devbox' (build.example) is not connected, so it is not tested.\n"
+            "To test it too: connect to it with ctrl+s, w, h, then run this again.\n",
+        )
+        self.assertEqual(self.log.read_text(), "")  # no login, and nothing ran there
+
+    def test_a_connected_host_is_tested_only_when_the_answer_is_y(self) -> None:
+        hosts.add("devbox", "build.example")
+        self.host.connect()
+        before = self.log.read_text()
+        for answer, tested in (("y", True), ("Y", True), (" y \n", True), ("", False), ("n", False), ("yes", False), ("no", False)):
+            with self.subTest(answer=answer):
+                chosen, asked, printed = self.offer([answer])
+                self.assertEqual(chosen, [("devbox", "build.example")] if tested else [])
+                self.assertEqual((asked, printed), ([self.QUESTION], ""))
+        self.assertEqual(self.log.read_text(), before)  # asking logs in to nothing and runs nothing there
+
+    def test_each_connected_host_is_asked_about_in_the_order_of_the_names(self) -> None:
+        hosts.add("b-host", "other.example")
+        hosts.add("A-host", "build.example")
+        hosts.add("c-host", "third.example")  # not connected
+        self.host.connect()
+        hosts.Ssh("other.example").connect()
+        chosen, asked, printed = self.offer(["n", "y"])
+        self.assertEqual(chosen, [("b-host", "other.example")])
+        self.assertEqual([q.split("'")[1] for q in asked], ["A-host", "b-host"])
+        self.assertIn("Remote host 'c-host' (third.example) is not connected", printed)
+        self.assertEqual(self.logged("LOGIN"), 2)  # the two logins above, and none by the offer
+
+    def test_a_damaged_list_of_hosts_is_said_and_no_host_is_tested(self) -> None:
+        hosts.LOCAL.write(hosts.HOSTS_FILE, "{ truncated")
+        chosen, asked, printed = self.offer([])
+        self.assertEqual((chosen, asked), ([], []))
+        self.assertTrue(printed.startswith("\nRemote hosts are not tested: hosts.json: "), printed)
+
+    def run_main(self, me: int | None, chosen: list, check_remote) -> tuple[list, str]:
+        """Run the self-test's main with its parts replaced: (the checks recorded, what was printed)."""
+        import contextlib
+
+        offered = []
+
+        def remote_hosts(ask):
+            offered.append(ask)
+            return chosen
+
+        self.selftest.update(run=lambda: me, remote_hosts=remote_hosts, check_remote=check_remote)
+        self.selftest["RESULTS"].clear()
+        with contextlib.redirect_stdout(io.StringIO()) as printed, mock.patch("builtins.input", side_effect=EOFError), \
+                open(os.devnull) as nothing, mock.patch.object(sys, "stdin", nothing):
+            self.selftest["main"]([])
+        self.offered = offered
+        return list(self.selftest["RESULTS"]), printed.getvalue()
+
+    def test_no_remote_host_is_offered_when_this_window_cannot_control_kitty(self) -> None:
+        results, _ = self.run_main(None, [("devbox", self.host)], lambda *a: self.fail("a remote host was tested"))
+        self.assertEqual((results, self.offered), ([], []))
+
+    def test_each_host_agreed_to_is_checked_with_this_window_and_a_failure_on_one_does_not_stop_the_next(self) -> None:
+        other = hosts.Ssh("other.example")
+        seen = []
+
+        def check_remote(label, machine, me):
+            seen.append((label, machine.address, me))
+            if label == "first":
+                raise hosts.HostError("build.example: not connected")
+            self.selftest["check"](f"remote {label}: a check", True)
+
+        results, printed = self.run_main(7, [("first", self.host), ("second", other)], check_remote)
+        self.assertEqual(seen, [("first", "build.example", 7), ("second", "other.example", 7)])
+        self.assertEqual(results, [("remote first: its checks ran to completion", False), ("remote second: a check", True)])
+        self.assertIn("FAIL  remote first: its checks ran to completion   (HostError('build.example: not connected'))", printed)
+        self.assertIn("\n1/2 checks passed\n", printed)
+        self.assertEqual(self.offered, [self.selftest["ask"]])
+
+    def test_the_question_is_answered_with_nothing_when_nobody_can_type(self) -> None:
+        with open(os.devnull) as nothing, mock.patch.object(sys, "stdin", nothing):  # not this test run's own terminal
+            with mock.patch("builtins.input", side_effect=EOFError):
+                self.assertEqual(self.selftest["ask"]("question? "), "")
+            with mock.patch("builtins.input", return_value="y") as typed:
+                self.assertEqual(self.selftest["ask"]("question? "), "y")
+        typed.assert_called_once_with("question? ")
+
+    def ask_on_a_terminal(self, holds_terminal: bool, typed_ahead: bytes, answer: bytes) -> str:
+        """Run the self-test's ask() in a process that leads a session on a terminal of its own, as in a kitty tab.
+
+        typed_ahead: keys typed before the process starts. answer: typed once the question is on the screen.
+        holds_terminal False: ask() runs in a background job of that session, and reading the terminal is replaced.
+        Returns what ask() returned, as text; "stopped" if the system stopped the process that asked.
+        """
+        import fcntl
+        import pty
+        import select
+        import termios
+
+        script = (
+            "import builtins, os, signal, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "path = os.path.join(sys.argv[1], 'workspace_selftest.py')\n"
+            "g = {'__name__': 'kitten'}\n"
+            "exec(compile(open(path).read(), path, 'exec'), g)\n"
+            "if sys.argv[2] == 'background':\n"
+            # A job in the background, as a shell would start it: a process group of its own,
+            # whose parent is in the same session and holds the terminal. (Without such a
+            # parent the system refuses a change to the terminal instead of stopping the process.)
+            "    builtins.input = lambda question: 'not read'\n"
+            "    job = os.fork()\n"
+            "    if job == 0:\n"
+            "        os.setpgid(0, 0); signal.signal(signal.SIGTTOU, signal.SIG_DFL)\n"
+            "        open(sys.argv[3], 'w').write(repr(g['ask']('question? ')))\n"
+            "        os._exit(0)\n"
+            "    _, status = os.waitpid(job, os.WUNTRACED)\n"
+            "    if os.WIFSTOPPED(status):\n"
+            "        open(sys.argv[3], 'w').write('stopped')\n"
+            "        os.kill(job, signal.SIGKILL); os.waitpid(job, 0)\n"
+            "    sys.exit(0)\n"
+            "open(sys.argv[3], 'w').write(repr(g['ask']('question? ')))\n"
+        )
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, slave)
+        self.addCleanup(os.close, master)  # first: closing it ends whatever is left on the terminal
+
+        def lead_a_session() -> None:
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        os.write(master, typed_ahead)
+        result = pathlib.Path(self._base.name) / "answer"  # not the terminal: the question is printed there
+        result.unlink(missing_ok=True)
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", script, str(CONFIG_DIR), "foreground" if holds_terminal else "background", str(result)],
+            stdin=slave, stdout=slave, stderr=slave, preexec_fn=lead_a_session,
+            env={**os.environ, "KITTY_CONFIG_DIRECTORY": str(CONFIG_DIR)},
+        )
+        try:
+            if holds_terminal:
+                shown, deadline = b"", time.monotonic() + 15
+                while b"question? " not in shown and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.1)[0]:
+                        shown += os.read(master, 1024)
+                self.assertIn(b"question? ", shown)  # the question is on the screen before the answer is typed
+                os.write(master, answer)
+            process.wait(timeout=15)
+            return result.read_text() if result.exists() else f"ended with status {process.returncode} and no answer"
+        except subprocess.TimeoutExpired:
+            return "stopped"
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    def test_keys_typed_before_the_question_do_not_answer_it(self) -> None:
+        # The checks before the question run for a while. A "y" typed meanwhile must not agree unseen.
+        self.assertEqual(self.ask_on_a_terminal(True, typed_ahead=b"y\n", answer=b"n\n"), "'n'")
+        self.assertEqual(self.ask_on_a_terminal(True, typed_ahead=b"", answer=b"y\n"), "'y'")
+
+    def test_a_self_test_that_does_not_hold_its_terminal_is_not_stopped_by_the_question(self) -> None:
+        # Only the process group that holds a terminal may change it. Any other is stopped when it tries.
+        self.assertEqual(self.ask_on_a_terminal(False, typed_ahead=b"y\n", answer=b""), "'not read'")
+
+    def test_the_sessions_of_a_host_are_listed_by_name_and_a_failure_is_not_taken_for_none(self) -> None:
+        calls = pathlib.Path(self._base.name) / "list_calls"
+        self.remote_program("opt/bin/zmx", f'echo "$*" >> "{calls}"\nprintf "win-0000000a\\nwin-0000000b\\n"')
+        self.use_config({"zmxPath": {"hosts": {"build.example": "~/opt/bin/zmx"}}})
+        self.host.connect()
+        sessions = self.selftest["remote_sessions"]
+        self.assertEqual(sessions(self.host), {"win-0000000a", "win-0000000b"})
+        self.assertEqual(calls.read_text(), "list --short\n")
+        self.assertNotIn("win-0000000", sessions(self.host))  # names, not a text that holds them
+        self.remote_program("opt/bin/zmx", "exit 0")  # no session at all: zmx prints nothing and succeeds
+        self.assertEqual(sessions(self.host), set())
+        self.remote_program("opt/bin/zmx", 'echo "error: no socket directory" >&2\nexit 1')
+        with self.assertRaises(hosts.HostError) as raised:
+            sessions(self.host)
+        self.assertEqual(str(raised.exception), "build.example: the zmx sessions could not be listed: error: no socket directory")
+        self.host.disconnect()
+        with self.assertRaises(hosts.HostError):  # not connected: not "no sessions"
+            sessions(self.host)
+
+
+class LiveFakeKitty:
+    """A stand-in kitty that keeps the windows it is asked to launch, with their user variables, until they are closed."""
+
+    def __init__(self) -> None:
+        self.windows: dict[int, dict] = {5: {}}  # window 5: where the self-test runs
+        self.on_launch = self.on_kitten = lambda *a: None
+        self._next = 100
+
+    def __call__(self, args: list[str]) -> str:
+        if args[0] == "ls":
+            return json.dumps([{"id": 1, "tabs": [{"id": 2, "windows": [{"id": k, "user_vars": v} for k, v in self.windows.items()]}]}])
+        if args[0] == "launch":
+            self._next += 1
+            self.windows[self._next] = dict(word.split("=", 1) for flag, word in zip(args, args[1:]) if flag == "--var")
+            self.on_launch(self.windows[self._next])
+            return str(self._next)
+        if args[0] == "close-window":
+            self.windows.pop(int(args[2].split(":")[1]), None)
+        if args[0] == "kitten":
+            self.on_kitten()
+        return ""
+
+
+class RemoteSelfTestCleanupTests(_SshTest):
+    """The self-test's checks on a remote host, when a step fails: what is left behind. Nothing, while the host can be reached."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        base = pathlib.Path(self._base.name)
+        self.running, self.kills = base / "running", base / "kills"
+        self.running.touch()
+        # A stand-in zmx on the "other machine": it lists the names in a file, and `kill` takes a name out of it.
+        zmx = (
+            'case "$1" in\n'
+            '  list) cat "R" ;;\n'
+            '  kill) echo "$2" >> "K"; awk -v n="$2" \'$0 != n\' "R" > "R.new"; mv "R.new" "R" ;;\n'
+            "esac"
+        )
+        self.remote_program("opt/bin/zmx", zmx.replace('"R', f'"{self.running}').replace('"K"', f'"{self.kills}"'))
+        self.use_config({"zmxPath": {"hosts": {"build.example": "~/opt/bin/zmx"}}})
+        self.host.connect()
+        self.selftest = load_kitten("workspace_selftest.py")
+        self.selftest["REMOTE_WAIT"] = 0.3
+        self.kitty = LiveFakeKitty()
+        self.kitty.on_launch = self.session_starts
+
+    def session_starts(self, linked: dict) -> None:
+        """A window was opened: its zmx session now runs on the host."""
+        with self.running.open("a") as f:
+            f.write(linked["kitty_window"] + "\n")
+
+    def check_remote(self) -> str:
+        """Run the remote checks from window 5. Returns what was printed (also kept when they raise)."""
+        import contextlib
+
+        with contextlib.redirect_stdout(io.StringIO()) as printed, mock.patch.object(kr, "_run", side_effect=self.kitty):
+            try:
+                self.selftest["check_remote"]("devbox", self.host, 5)
+            finally:
+                self.printed = printed.getvalue()
+        return self.printed
+
+    def results(self) -> list[tuple[str, bool]]:
+        return [(name.replace("remote devbox: ", ""), ok) for name, ok in self.selftest["RESULTS"]]
+
+    def left(self) -> tuple[list[str], str, dict]:
+        """(the store files on the host, the sessions running there, the kitty windows here)."""
+        return sorted(os.listdir(self.remote_store)), self.running.read_text(), self.kitty.windows
+
+    def test_a_step_that_fails_ends_the_checks_and_everything_made_is_removed(self) -> None:
+        printed = self.check_remote()  # the stand-in kitty runs no kitten, so the split never opens
+        self.assertEqual([ok for _, ok in self.results()], [True] * 5 + [False])
+        self.assertEqual(self.results()[-1][0], "the split key adds a window and records it on the host, in the background")
+        self.assertEqual(self.left(), ([], "", {5: {}}))
+        self.assertIn("cleanup: killed the leftover selftest workspace on build.example\n", printed)
+        self.assertEqual(self.logged("LOGIN"), 1)
+
+    def test_a_split_that_opened_and_was_never_recorded_has_its_session_ended_too(self) -> None:
+        def a_split_that_is_not_recorded() -> None:
+            self.kitty.windows[102] = {**self.kitty.windows[101], "kitty_window": "win-0000beef"}
+            self.session_starts(self.kitty.windows[102])
+
+        self.kitty.on_kitten = a_split_that_is_not_recorded
+        printed = self.check_remote()
+        self.assertFalse(self.results()[-1][1])
+        self.assertEqual(self.left(), ([], "", {5: {}}))
+        self.assertEqual(self.kills.read_text().splitlines()[-1], "win-0000beef")  # killing the workspace did not end it
+        self.assertIn("cleanup: ended 1 leftover zmx session(s) on build.example\n", printed)
+
+    def test_when_the_connection_goes_half_way_its_windows_are_closed_and_it_says_what_is_left_on_the_host(self) -> None:
+        self.kitty.on_kitten = self.host.disconnect
+        with self.assertRaises(hosts.HostError):
+            self.check_remote()
+        files, running, windows = self.left()
+        (ws_file,) = files  # the host could not be reached any more: the workspace and its session are still there
+        self.assertEqual(windows, {5: {}})  # its window here is closed all the same
+        self.assertIn(
+            f"cleanup failed on build.example, remove by hand: the workspace {ws_file[:-5]} (build.example: not connected)\n", self.printed
+        )
+        self.assertIn(f"cleanup failed on build.example, end by hand there: zmx kill {running.strip()} (", self.printed)
+        self.assertIn("cleanup: closed a leftover window of the selftest workspace\n", self.printed)
+        self.assertEqual(self.logged("LOGIN"), 1)  # it did not log in again to clean up
 
 
 if __name__ == "__main__":

@@ -1,4 +1,8 @@
-"""ctrl+s, shift+t: rename this window's tab. The name is saved, so it survives a restart. See DESIGN.md."""
+"""ctrl+s, shift+t: rename this window's tab. The name is saved, so it survives a restart. See DESIGN.md.
+
+Two halves (DESIGN.md, "Control path"): main() asks for the name in an overlay window, then
+kitty calls handle_result in its own process with the answer.
+"""
 
 from __future__ import annotations
 
@@ -10,31 +14,23 @@ _HERE = os.environ.get("KITTY_CONFIG_DIRECTORY") or os.path.expanduser("~/.confi
 if _HERE not in sys.path:  # kittens may not have their own dir on sys.path
     sys.path.insert(0, _HERE)
 
-from workspaces import actions, kitty_remote  # noqa: E402
-from workspaces.kitten_util import quiet  # noqa: E402
+from workspaces import actions  # noqa: E402
+from workspaces.kitten_util import quiet, run_in_kitty  # noqa: E402
 
 
 def main(args: list[str]) -> str:
+    """Runs in an overlay window. Only asks for the name: an overlay has no way to talk to
+    kitty (remote control is off), so the answer is returned and handle_result applies it."""
     try:
-        anchor = kitty_remote.anchor_id()
-        if anchor is None:
-            return ""
-        name = input("Tab name: ").strip()
-        if name:
-            actions.rename_tab(anchor, name)
+        return input("Tab name: ").strip()
     except EOFError:
-        pass
-    except Exception as e:
-        print(f"rename failed: {e}")
-        try:
-            input("\nPress Enter to close.")
-        except EOFError:
-            pass
-    return ""
+        return ""
 
 
 main = quiet(main)
 
 
-if __name__ == "__main__":
-    main(sys.argv[1:])
+def handle_result(args: list[str], answer: str, target_window_id: int, boss) -> None:
+    if answer:  # blank or cancelled: leave the name alone
+        run_in_kitty(boss, target_window_id, "Rename tab", lambda win: actions.rename_tab(win, answer),
+                     remote=("rename_tab", answer))

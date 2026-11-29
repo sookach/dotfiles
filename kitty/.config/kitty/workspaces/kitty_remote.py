@@ -1,24 +1,80 @@
-"""Side-effecting kitty operations: everything here runs `kitten @`. See DESIGN.md.
+"""Side-effecting kitty operations: everything here runs kitty remote-control commands. See DESIGN.md.
 
 Pure argv builders and state readers live in kitty_cmd.py. The functions here combine
-them with `kitten @` calls and with the store to open, reattach, and place workspaces.
+them with kitty commands and with the store to open, reattach, and place workspaces.
+
+Every command goes through _run(), which has two transports (DESIGN.md, "Control path"):
+- a `kitten @` subprocess, for code running in a kitty window (the picker, startup restore,
+  the self-test) or as a background process of kitty (workspace_action.py). kitty must have
+  started it with `--allow-remote-control`.
+- kitty's own process, inside an inside_kitty() block, for the key-bound kittens.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import shlex
 import subprocess
-from typing import Any
+from typing import Any, Iterator
 
 from . import kitty_cmd as kc
 from . import ops, storage
+from .hosts import LOCAL, Host
 from .models import STATE_DETACHED, STATE_OPEN, Window, Workspace
 from .ops import set_state
 
 
+# Set by inside_kitty() to (boss, window). While set, _run() calls kitty directly.
+_inside: tuple[Any, Any] | None = None
+
+
+@contextlib.contextmanager
+def inside_kitty(boss: Any, kitty_win_id: int | None) -> Iterator[None]:
+    """Send this module's kitty commands through kitty's own process for the block.
+
+    For code that kitty itself runs: a kitten's handle_result. `boss` is kitty's Boss object
+    and `kitty_win_id` is the window the kitten was run on. Commands then go through
+    boss.call_remote_control(), which kitty documents for kittens. It takes the arguments
+    of `kitten @`, needs no subprocess, and works with allow_remote_control off.
+
+    It is not identical to `kitten @`: a command with no output returns None (here ""),
+    and argument handling done by the `kitten` client is skipped (set-tab-title does not
+    expand backslash escapes). The calls run on kitty's UI thread, so keep the block short.
+    """
+    global _inside
+    previous = _inside
+    _inside = (boss, boss.window_id_map.get(kitty_win_id))
+    try:
+        yield
+    finally:
+        _inside = previous
+
+
+def in_kitty() -> bool:
+    """Whether this code is running in kitty's own process (inside an inside_kitty() block)."""
+    return _inside is not None
+
+
+def _control_fds() -> tuple[int, ...]:
+    """kitty gives a background process its control channel as an open file and names it in
+    KITTY_LISTEN_ON as `fd:<number>`. `kitten @` needs that file too, so it is passed on."""
+    channel = os.environ.get("KITTY_LISTEN_ON", "")
+    return (int(channel[3:]),) if channel.startswith("fd:") and channel[3:].isdigit() else ()
+
+
 def _run(args: list[str]) -> str:
-    res = subprocess.run([kc.kitten_bin(), "@", *args], capture_output=True, text=True)
+    """Run one kitty remote-control command; return what it prints. RuntimeError if it fails."""
+    if _inside is not None:
+        boss, window = _inside
+        try:
+            out = boss.call_remote_control(window, tuple(args))
+        except (Exception, SystemExit) as e:
+            # Same wording as the subprocess path, so callers can match on either.
+            raise RuntimeError(f"kitten @ {' '.join(args[:2])} failed: {e}") from e
+        return out if isinstance(out, str) else ""
+    res = subprocess.run([kc.kitten_bin(), "@", *args], capture_output=True, text=True, pass_fds=_control_fds())
     if res.returncode != 0:
         raise RuntimeError(
             f"kitten @ {' '.join(args[:2])} failed: {res.stderr.strip() or res.stdout.strip()}"
@@ -33,39 +89,8 @@ def ls(match: str | None = None) -> list[dict[str, Any]]:
     return json.loads(_run(["ls", *([] if match is None else ["--match", match])]))
 
 
-def anchor_id() -> int | None:
-    """The window the user was in when the kitten was launched.
-
-    A kitten run as an overlay has KITTY_WINDOW_ID set to the overlay. The overlay
-    sits in the same tab as the window it covers, so that is the anchor: a window in
-    this tab that some overlay is attached to. Otherwise (the kitten runs in a plain
-    window, e.g. cmd+n's picker or the self-test) the anchor is the window itself.
-
-    `state:overlay_parent` alone is not enough: it matches windows that have an
-    overlay anywhere, not only the one this kitten runs in.
-    """
-    self_id = self_window_id()
-    if self_id is None:
-        return None
-    try:
-        state = ls()
-    except RuntimeError:
-        return self_id
-    tab_ids = {w.get("id") for w in kc.tab_windows(state, self_id)} - {self_id}
-    if tab_ids:
-        try:
-            parents = {w.get("id") for w in kc.windows(ls(match="state:overlay_parent"))}
-        except RuntimeError:
-            # kitten @ exits non-zero with "No matching windows" when nothing matches.
-            parents = set()
-        for wid in tab_ids:
-            if wid in parents:
-                return wid
-    return self_id
-
-
 def self_window_id() -> int | None:
-    """The window the kitten process is running in. For an overlay, this is the overlay itself."""
+    """The kitty window this process is running in (the picker's own window, the self-test's)."""
     raw = os.environ.get("KITTY_WINDOW_ID", "")
     return int(raw) if raw.isdigit() else None
 
@@ -75,11 +100,42 @@ def config_dir() -> str:
 
 
 def launch_picker_os_window() -> int:
-    """cmd+n: a new OS window running the picker as its only window (no overlay)."""
+    """cmd+n: a new OS window running the picker as its only window (no overlay).
+
+    The picker drives kitty with `kitten @` from that window, so the window is granted
+    remote control. Nothing else is: allow_remote_control is off in kitty.conf.
+    """
     picker = os.path.join(config_dir(), "workspace_picker.py")
-    return int(
-        _run(["launch", "--type=os-window", kc.kitten_bin(), picker, "--command", "select"]).strip()
-    )
+    run_picker = [kc.kitty_bin(), "+launch", picker, "--command", "select"]  # as in kitty.conf
+    argv = ["launch", "--type=os-window", "--allow-remote-control", *run_picker]
+    return int(_run(argv).strip())
+
+
+def run_in_background(title: str, action: str, *args: object, control: bool = True) -> None:
+    """Have kitty start workspace_action.py as a background process to run one action. Does not wait.
+
+    For an action on a workspace of another machine, started from inside kitty: kitty must
+    not wait for that machine. `title` heads the error window if the action fails. With
+    control=False the process can neither drive kitty nor show an error; recording that a
+    window closed needs neither.
+    """
+    grant = ["--allow-remote-control"] if control else []
+    program = [kc.kitty_bin(), "+launch", os.path.join(config_dir(), "workspace_action.py")]
+    _run(["launch", "--type=background", *grant, *program, json.dumps([title, action, *args])])
+
+
+def _as_it_is(text: str) -> str:
+    """`text` as one word for kitty's action parser, which would otherwise expand $NAME in
+    it, and a ~ at its start. A $ is doubled. A ~ at the start gets a character of no width
+    in front of it."""
+    text = text.replace("$", "$$")
+    return shlex.quote("\u200b" + text if text.startswith("~") else text)
+
+
+def show_error(title: str, message: str) -> None:
+    """Show a message in kitty's error window. For a program outside kitty's own process."""
+    # `action` takes one word and splits it again.
+    _run(["action", f"show_error {_as_it_is(title)} {_as_it_is(message)}"])
 
 
 # ---- single operations --------------------------------------------------------
@@ -88,10 +144,6 @@ def launch_picker_os_window() -> int:
 def launch(kind: str, cmd: list[str], **kw: Any) -> int:
     """Launch a kitty window or tab running `cmd`. Returns the new kitty window id."""
     return int(_run(kc.launch_argv(kind=kind, cmd=cmd, **kw)).strip())
-
-
-def run_set_vars(kitty_win_id: int, ws_id: str, win_id: str) -> None:
-    _run(kc.set_vars_argv(kitty_win_id, ws_id, win_id))
 
 
 def run_close(kitty_win_id: int) -> None:
@@ -104,7 +156,7 @@ def run_close(kitty_win_id: int) -> None:
 
 
 def run_set_tab_title(kitty_win_id: int, title: str) -> None:
-    _run(["set-tab-title", "--match", f"id:{kitty_win_id}", title])
+    _run(["set-tab-title", "--match", kc.tab_match(kitty_win_id), title])
 
 
 def run_focus_workspace(ws_id: str) -> None:
@@ -121,47 +173,51 @@ def _launch_win(
     kind: str,
     match: str | None,
     location: str | None = None,
+    host: Host = LOCAL,
 ) -> int:
     """Launch one stored window as a zmx attach in kitty, tag it, and mark it open."""
     title = tab_label if kind in ("os-window", "tab") else None
+    command, cwd = host.attach_command(win.id, win.cwd)
     kid = launch(
         kind,
-        kc.zmx_attach_argv(win.id),
+        command,
         match=match,
         location=location,
-        cwd=win.cwd,
+        cwd=cwd,
         tab_title=title,
+        user_vars=kc.workspace_vars(ws.id, win.id, host.address),
     )
-    run_set_vars(kid, ws.id, win.id)
     set_state(ws, win.id, STATE_OPEN)
     return kid
 
 
-def reattach_window(ws_id: str, win_id: str) -> str:
-    """Put one detached window back in its workspace's open OS window.
+def reattach_window(ws_id: str, win_id: str, host: Host = LOCAL) -> str:
+    """Put one detached window back in its workspace's open OS window. The workspace is stored on `host`.
 
     It goes beside a window of its own tab if one is open, otherwise as a new tab.
-    Only works for a workspace that is open somewhere (cmd+k opens a closed one).
+    Only works for a workspace that is open somewhere (cmd+k, or Remote hosts, opens a closed one).
+    A workspace on another machine: the caller has connected to `host` and checked its zmx.
     """
     state = ls()
-    open_map = kc.open_window_map(state, ws_id)
+    open_map = kc.open_window_map(state, ws_id, host.address)
     if not open_map:
-        raise RuntimeError("the workspace isn't open; open it from cmd+k first")
+        raise RuntimeError("the workspace isn't open; open it first")
     if win_id in open_map:
         raise RuntimeError("that window is already open")
-    ws = storage.load(ws_id)
-    if ws is None:
-        raise KeyError(ws_id)
-    found = ops.find_window(ws, win_id)
-    if found is None:
-        raise KeyError(win_id)
-    tab, win = found
-    beside = [open_map[w.id] for w in tab.windows if w.id in open_map]
-    if beside:
-        _launch_win(ws, tab.label, win, "window", f"id:{beside[0]}", location=win.placement or "vsplit")
-    else:
-        _launch_win(ws, tab.label, win, "tab", f"id:{next(iter(open_map.values()))}")
-    storage.save(ws)
+    with host.exclusive():
+        ws = storage.load(ws_id, host)
+        if ws is None:
+            raise KeyError(ws_id)
+        found = ops.find_window(ws, win_id)
+        if found is None:
+            raise KeyError(win_id)
+        tab, win = found
+        beside = [open_map[w.id] for w in tab.windows if w.id in open_map]
+        if beside:
+            _launch_win(ws, tab.label, win, "window", kc.tab_match(beside[0]), location=win.placement or "vsplit", host=host)
+        else:
+            _launch_win(ws, tab.label, win, "tab", kc.tab_match(next(iter(open_map.values()))), host=host)
+        storage.save(ws, host)
     return "reattached"
 
 
@@ -171,8 +227,9 @@ def open_workspace(
     close_anchor: bool = False,
     new_os_window: bool = False,
     close_window: int | None = None,
+    host: Host = LOCAL,
 ) -> str:
-    """Open `ws`. Returns 'opened' or 'focused'.
+    """Open `ws`, which is stored on `host`. Returns 'opened' or 'focused'.
 
     - Already open somewhere: focus it. Its detached windows are not restored here;
       use reattach_window to bring one back.
@@ -183,6 +240,7 @@ def open_workspace(
       because the picker overlay runs over it.
     - close_anchor: the anchor is the picker's own window (cmd+n), an empty placeholder;
       it is closed once something has opened in its place.
+    - A workspace on another machine: the caller has connected to `host` and checked its zmx.
     """
     state = ls()
     if not any(tab.windows for tab in ws.tabs):
@@ -219,29 +277,33 @@ def open_workspace(
         for win in tab.windows:
             if tab_anchor is None:
                 if new_os_window and os_anchor is None:
-                    kid = _launch_win(ws, tab.label, win, "os-window", None)
+                    kid = _launch_win(ws, tab.label, win, "os-window", None, host=host)
                     os_anchor = kid
                 else:
                     target = os_anchor if os_anchor is not None else anchor
-                    kid = _launch_win(ws, tab.label, win, "tab", f"id:{target}")
+                    kid = _launch_win(ws, tab.label, win, "tab", kc.tab_match(target), host=host)
                 tab_anchor = kid
             else:
                 kid = _launch_win(
-                    ws, tab.label, win, "window", f"id:{tab_anchor}", location=win.placement or "vsplit"
+                    ws, tab.label, win, "window", kc.tab_match(tab_anchor), location=win.placement or "vsplit", host=host
                 )
             launched += 1
-    storage.save(ws)
-    storage.add_open_id(ws.id)
+    storage.save(ws, host)
+    if host.address is None:
+        storage.add_open_id(ws.id)  # for startup restore, which cannot log in to another machine
 
     if old_ws_id and old_windows:
-        old = storage.load(old_ws_id)
+        # A workspace of another machine is only closed here. The watcher sees each window
+        # close and has it marked detached there, in the background.
+        on_this_machine = not kc.window_var(state, anchor, kc.VAR_HOST)
+        old = storage.load(old_ws_id) if on_this_machine else None
         if old is not None:
             for kw in old_windows:
                 win_id = (kw.get("user_vars") or {}).get(kc.VAR_WINDOW)
                 if win_id:
                     set_state(old, win_id, STATE_DETACHED)
             storage.save(old)
-        if len(old_windows) == len(kc.windows_of_workspace(state, old_ws_id)):
+        if on_this_machine and len(old_windows) == len(kc.windows_of_workspace(state, old_ws_id)):
             storage.remove_open_id(old_ws_id)  # nothing of it is left open anywhere
         for kw in sorted(old_windows, key=lambda w: w.get("id") == anchor):
             run_close(kw["id"])
