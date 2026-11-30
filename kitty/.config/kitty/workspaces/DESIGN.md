@@ -126,7 +126,7 @@ prints, cannot drive kitty. The code reaches kitty in two ways. Both end in
    kitty window, started with `kitty +launch <file>`, which runs a Python file with kitty's
    own Python (`kitten <file>` does the same and is slower to start).
    There `_run()` starts a `kitten @` subprocess, which works only because each
-   of those windows is launched with `--allow-remote-control`: in kitty.conf (cmd+k, the
+   of those windows is launched with `--allow-remote-control`: in kitty.conf (the
    `ws_*` aliases, ctrl+s w t), in `startup.session`, and in
    `kitty_remote.launch_picker_os_window()` for cmd+n. A launch of one of them without that
    flag fails with "Remote control is disabled".
@@ -172,11 +172,11 @@ startup. Restart kitty after changing either.
 | ctrl+s, x | Detach: close the kitty window; zmx keeps running; state becomes `detached` |
 | cmd+shift+w | Close this workspace's windows in this OS window: detached, not killed. Plain windows in that OS window stay |
 | ctrl+s, shift+x | Kill one window: `zmx kill`, remove it from the store, close it |
-| cmd+k | Workspace picker (`--command select`) in its own tab, anchored to the window you came from. Full window size, not zmx-backed; closes when done |
+| cmd+k | The command menu: every workspace command, including the detached-windows list and remote hosts. In its own tab, anchored to the window you came from. Full window size, not zmx-backed; closes when done |
 | ctrl+s, w, r | Rename the current workspace (label only) |
 | ctrl+s, shift+t | Rename this window's tab: the saved label and kitty's title change together, so the name survives a restart |
 | ctrl+s, w, k | Kill a workspace: pick one and confirm. Its zmx sessions end, its windows close, and it is deleted. No undo |
-| ctrl+s, w, m | The command menu: every command below, including the detached-windows list |
+| ctrl+s, w, m | Workspace picker (`--command select`): open a workspace or switch to one. In its own tab, as the menu is |
 | ctrl+s, w, h | Remote hosts: add one, connect to it (the login), open a workspace stored on it or start one there |
 | ctrl+s, w, t | Run the live self-test (`workspace_selftest.py`) in its own tab. It then offers to test each remote host that is connected |
 
@@ -195,7 +195,7 @@ startup. Restart kitty after changing either.
 - The watcher runs inside kitty's process. It may only import the pure
   `workspaces` package, never kitten or kitty-internal modules.
 
-## Opening a workspace (cmd+k)
+## Opening a workspace (ctrl+s, w, m)
 
 The picker runs in its own tab and is anchored to the window the user was in (the "anchor").
 kitty.conf passes it as `--anchor @active-kitty-window-id`. For cmd+n the picker is the only
@@ -213,7 +213,7 @@ window of a new OS window, so it is its own anchor.
    in this OS window are marked `detached` and closed. Their zmx sessions keep
    running. The anchor is closed last, because the picker overlay runs over it.
 
-Each OS window therefore holds at most one workspace at a time. cmd+k replaces
+Each OS window therefore holds at most one workspace at a time. Opening one replaces
 the current one in place rather than opening a new OS window.
 
 Layout is an ordered list of tabs and windows. Split geometry is not restored (v1).
@@ -221,8 +221,8 @@ Layout is an ordered list of tabs and windows. Split geometry is not restored (v
 
 ## Reattaching and pruning detached windows
 
-cmd+k on an open workspace only focuses it. Detached windows are never restored
-automatically.
+Opening a workspace that is already open only focuses it. Detached windows are never
+restored automatically.
 
 The command menu's "Detached windows" entry lists every stored window that is not open in kitty.
 Once a remote host is saved it asks first which machine's windows to list (Remote hosts).
@@ -258,8 +258,8 @@ Off by default.
 ## The command menu (picker)
 
 Every custom command lives in one menu. The picker (`workspace_picker.py`, logic in
-`workspaces/menu.py`) runs in its own tab. With no arguments it shows the base menu; with
-`--command <name>` it runs one command directly, which is how the command palette and cmd+k use it.
+`workspaces/menu.py`) runs in its own tab. With no arguments it shows the base menu, which is what cmd+k opens; with
+`--command <name>` it runs one command directly, which is how the command palette and the other keys use it.
 
 Base menu: select workspace (with New workspace at the top), new workspace (asks for a name),
 rename workspace, kill workspace, new tab, split right, split down, rename tab, kill this window,
@@ -269,8 +269,8 @@ Lists use fzf when it's installed (fuzzy search, arrow keys), and a numbered pro
 In the detached list: Enter reattaches, ctrl-x prunes, F3 prunes all.
 
 kitty.conf defines an action alias for each command (`ws_*`), so a key can be mapped to any
-of them by name. Three are: ctrl+s, w, k (`ws_kill_workspace`), ctrl+s, w, m (`ws_menu`) and
-ctrl+s, w, h (`ws_hosts`).
+of them by name. Four are: cmd+k (`ws_menu`), ctrl+s, w, m (`ws_open_workspace`),
+ctrl+s, w, k (`ws_kill_workspace`) and ctrl+s, w, h (`ws_hosts`).
 
 ## Remote hosts
 
@@ -360,8 +360,8 @@ mark the windows detached in the host's store, one after the other under the loc
 
 Not built yet, for a workspace on another machine:
 
-- Startup restore, and the cmd+k list: both hold this machine's workspaces only. Restoring
-  a remote workspace at startup would need a login.
+- Startup restore, and the list of workspaces that ctrl+s, w, m opens: both hold this
+  machine's workspaces only. Restoring a remote workspace at startup would need a login.
 - A window that is closed while its connection is gone stays marked open in the host's
   store, because the store cannot be reached. That mark only feeds the "N detached" count
   in the list of workspaces. Whether a window is open is always read from kitty itself, so
@@ -461,6 +461,7 @@ Not yet run live:
   kitty on Linux, with the real ssh client against an sshd on the same machine and the real zmx.
   So were a connection that is cut and one that goes silent, with windows open, and kitty
   quitting with remote windows open. A network that really drops (sleep, VPN) was not.
-- The kitty.conf key chords themselves: the self-test has kitty run the kitten files and the
-  three mapped aliases, but it does not press keys. The cmd+k launch of the picker.
+- The kitty.conf key chords themselves: the self-test has kitty run the kitten files and
+  three of the four mapped aliases, but it does not press keys. It does not run
+  `ws_open_workspace` (ctrl+s, w, m).
 - `close_window` does not prompt when a zmx client is running.

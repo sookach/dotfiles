@@ -856,7 +856,7 @@ class NewBehaviourTests(_StoreTest):
 
 
     def test_picker_window_is_closed_when_done_on_both_paths(self) -> None:
-        # cmd+k runs the picker in its own tab (window 8), anchored to the user's window (5).
+        # The picker runs in its own tab (window 8), anchored to the user's window (5).
         ws = ops.new_workspace("api")
         ops.add_window(ws, "editor", None)
         storage.save(ws)
@@ -1272,10 +1272,19 @@ class KeymapConfigTests(unittest.TestCase):
         self.aliases = {w[1]: w[2:] for w in lines if len(w) > 2 and w[0] == "action_alias"}
         self.ws_keys = {w[1]: w[2] for w in lines if len(w) == 3 and w[0] == "map" and w[2].startswith("ws_")}
 
-    def test_kill_and_menu_have_keys(self) -> None:
+    def test_the_keys_of_the_picker_commands(self) -> None:
         self.assertEqual(
-            self.ws_keys, {"ctrl+s>w>k": "ws_kill_workspace", "ctrl+s>w>m": "ws_menu", "ctrl+s>w>h": "ws_hosts"}
+            self.ws_keys,
+            {"cmd+k": "ws_menu", "ctrl+s>w>m": "ws_open_workspace", "ctrl+s>w>k": "ws_kill_workspace", "ctrl+s>w>h": "ws_hosts"},
         )
+
+    def test_the_workspace_list_is_what_its_alias_runs_and_each_of_the_two_keys_is_mapped_once(self) -> None:
+        open_workspace = self.aliases["ws_open_workspace"]
+        self.assertEqual(open_workspace[open_workspace.index("--command") + 1], "select")
+        words = [line.split() for line in (CONFIG_DIR / "kitty.conf").read_text().splitlines()]
+        mapped = [w[1] for w in words if len(w) > 2 and w[0] == "map"]
+        for key in ("cmd+k", "ctrl+s>w>m"):
+            self.assertEqual(mapped.count(key), 1, key)
 
     def test_every_mapped_alias_is_defined(self) -> None:
         for key, alias in self.ws_keys.items():

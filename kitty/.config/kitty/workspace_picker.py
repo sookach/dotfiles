@@ -1,12 +1,12 @@
 """The picker: the workspace command menu. See DESIGN.md and workspaces/menu.py.
 
-Run with no arguments for the base menu, or with `--command <name>` to run one command
-directly (the command palette and cmd+k use that). `--anchor <id>` is the window the user came
+Run with no arguments for the base menu (cmd+k), or with `--command <name>` to run one command
+directly (the command palette and the other keys use that). `--anchor <id>` is the window the user came
 from. The picker runs in its own tab (full window size, not zmx-backed) and ends when the
 command does. It drives kitty with `kitten @`, so every launch of it passes
 --allow-remote-control (kitty.conf, and kitty_remote.launch_picker_os_window for cmd+n).
 
-  --command select              pick a workspace to open (cmd+k, cmd+n)
+  --command select              pick a workspace to open (ctrl+s w m, cmd+n)
   --command detached            detached windows: Enter reattaches, ctrl-x prunes, F3 prunes all
   --command kill_workspace      pick a workspace to kill
   --command hosts               remote hosts: add, connect, open or start a workspace on one

@@ -195,7 +195,7 @@ def reattach_window(ws_id: str, win_id: str, host: Host = LOCAL) -> str:
     """Put one detached window back in its workspace's open OS window. The workspace is stored on `host`.
 
     It goes beside a window of its own tab if one is open, otherwise as a new tab.
-    Only works for a workspace that is open somewhere (cmd+k, or Remote hosts, opens a closed one).
+    Only works for a workspace that is open somewhere (the workspace list, or Remote hosts, opens a closed one).
     A workspace on another machine: the caller has connected to `host` and checked its zmx.
     """
     state = ls()

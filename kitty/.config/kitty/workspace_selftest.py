@@ -396,10 +396,10 @@ def check_error_message(me: int) -> None:
 
 
 def check_picker_commands() -> None:
-    """The three `ws_*` aliases that kitty.conf maps to keys, run by kitty the way the key runs them.
+    """Three of the `ws_*` aliases that kitty.conf maps to keys, run by kitty the way the key runs them.
 
     ctrl+s, w, k (ws_kill_workspace): kills a throwaway workspace through the picker.
-    ctrl+s, w, m (ws_menu): the command menu opens.
+    cmd+k (ws_menu): the command menu opens.
     ctrl+s, w, h (ws_hosts): the list of remote hosts opens. Nothing is picked, so no host is contacted.
 
     The kill list holds every real workspace too. The throwaway is chosen by its label, never
@@ -508,7 +508,7 @@ def run() -> int | None:
               f"states={store_states(ws.id)}")
         check("detach: zmx session survives the window closing", zmx_alive(target_win))
 
-        # 4. reattach: cmd+k on an open workspace brings the detached window back
+        # 4. opening a workspace that is open only focuses it; reattaching brings the detached window back
         result = kr.open_workspace(storage.load(ws.id), anchor=None, new_os_window=True)
         check("open of an open workspace: returns 'focused'", result == "focused", result)
         check("open of an open workspace: restores nothing", len(ws_windows(ws.id)) == 2,
