@@ -246,5 +246,19 @@ create_manipulator(
     }
 )
 
+create_manipulators(
+    {
+        "from": {"key_code": "left_control", "modifiers": {"mandatory": ["fn"]}},
+        "to": [{"pointing_button": "button1"}],
+    },
+    {
+        "from": {
+            "apple_vendor_top_case_key_code": "keyboard_fn",
+            "modifiers": {"mandatory": ["left_control"]},
+        },
+        "to": [{"pointing_button": "button1"}],
+    },
+)
+
 print(json.dumps(config))
 
