@@ -260,25 +260,68 @@ vim.keymap.set({ 'n' }, '<leader>lo', '<cmd>Lspsaga outline<cr>')
 vim.keymap.set({ 'n' }, '<leader>lij', '<cmd>Lspsaga diagnostic_jump_prev<cr>')
 vim.keymap.set({ 'n' }, '<leader>lik', '<cmd>Lspsaga diagnostic_jump_next<cr>')
 
-local prev_scrolloff = nil
-local function toggle_typewriter()
-  if prev_scrolloff == nil then
-    prev_scrolloff = vim.o.scrolloff
-    vim.o.scrolloff = 999
-  else
-    vim.o.scrolloff = prev_scrolloff
-    prev_scrolloff = nil
+-- Typewriter mode: Keep buffer centered around cursor, including bottom.
+local typewriter_augroup = nil
+
+local function center_cursor()
+  local mode = vim.api.nvim_get_mode().mode
+  if (mode ~= 'n' and mode ~= 'i' and mode ~= 'v') or
+      vim.fn.pumvisible() ~= 0 or vim.bo.buftype ~= '' then
+    return
+  end
+
+  -- Preserve cursor position so `normal! zz` doesn't clamp the EOL column in
+  -- insert mode.
+  local pos = mode == 'i' and vim.api.nvim_win_get_cursor(0)
+  vim.cmd('normal! zz')
+  if pos then
+    vim.api.nvim_win_set_cursor(0, pos)
   end
 end
 
-vim.keymap.set('n', '<leader>mt', toggle_typewriter,
-  {
-    desc = 'Toggle typewriter mode',
-    noremap = true,
-    silent = true
+local function enable_typewriter()
+  if typewriter_augroup then
+    return
+  end
+  typewriter_augroup = vim.api.nvim_create_augroup('TypewriterMode', {
+    clear = true
   })
+  vim.api.nvim_create_autocmd({ 'CursorMoved', 'CursorMovedI' }, {
+    group = typewriter_augroup,
+    callback = center_cursor,
+  })
+end
 
-toggle_typewriter()
+local function toggle_typewriter()
+  if typewriter_augroup then
+    vim.api.nvim_del_augroup_by_id(typewriter_augroup)
+    typewriter_augroup = nil
+  else
+    enable_typewriter()
+    center_cursor()
+  end
+end
+
+vim.keymap.set('n', '<leader>mt', toggle_typewriter, {
+  desc = 'Toggle typewriter mode',
+  noremap = true,
+  silent = true
+})
+
+-- Enable by default only after Neovim finishes startup (or immediately if
+-- re-sourcing init.lua)
+if vim.v.vim_did_enter == 1 then
+  enable_typewriter()
+  center_cursor()
+else
+  vim.api.nvim_create_autocmd('VimEnter', {
+    once = true,
+    callback = function()
+      enable_typewriter()
+      vim.schedule(center_cursor)
+    end,
+  })
+end
 
 
 vim.api.nvim_create_user_command('PackClean', function()
