@@ -260,6 +260,27 @@ vim.keymap.set({ 'n' }, '<leader>lo', '<cmd>Lspsaga outline<cr>')
 vim.keymap.set({ 'n' }, '<leader>lij', '<cmd>Lspsaga diagnostic_jump_prev<cr>')
 vim.keymap.set({ 'n' }, '<leader>lik', '<cmd>Lspsaga diagnostic_jump_next<cr>')
 
+local prev_scrolloff = nil
+local function toggle_typewriter()
+  if prev_scrolloff == nil then
+    prev_scrolloff = vim.o.scrolloff
+    vim.o.scrolloff = 999
+  else
+    vim.o.scrolloff = prev_scrolloff
+    prev_scrolloff = nil
+  end
+end
+
+vim.keymap.set('n', '<leader>mt', toggle_typewriter,
+  {
+    desc = 'Toggle typewriter mode',
+    noremap = true,
+    silent = true
+  })
+
+toggle_typewriter()
+
+
 vim.api.nvim_create_user_command('PackClean', function()
   local inactive = {}
   for _, p in ipairs(vim.pack.get()) do
