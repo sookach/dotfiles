@@ -290,6 +290,19 @@ local function enable_typewriter()
     group = typewriter_augroup,
     callback = center_cursor,
   })
+  vim.api.nvim_create_autocmd('BufWinEnter', {
+    group = typewriter_augroup,
+    callback = function(args)
+      local win = vim.api.nvim_get_current_win()
+      -- :edit restores the cursor after BufWinEnter and may not fire CursorMoved.
+      vim.schedule(function()
+        if typewriter_augroup and vim.api.nvim_get_current_win() == win and
+            vim.api.nvim_get_current_buf() == args.buf then
+          center_cursor()
+        end
+      end)
+    end,
+  })
 end
 
 local function toggle_typewriter()
