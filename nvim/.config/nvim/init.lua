@@ -250,7 +250,8 @@ vim.pack.add { 'https://github.com/nvimdev/lspsaga.nvim' }
 local lspsaga = require('lspsaga')
 lspsaga.setup {
   symbol_in_winbar = { enable = false },
-  outline = { layout = 'normal' }
+  outline = { layout = 'normal' },
+  lightbulb = { enable = false },
 }
 
 vim.keymap.set({ 'n' }, '<leader>lk', '<cmd>Lspsaga hover_doc<cr>')
