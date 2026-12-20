@@ -1,5 +1,9 @@
 return {
-  cmd = { 'clangd' },
+  cmd = {
+    "clangd",
+    "-j=4",
+    "--background-index-priority=background",
+  },
   filetypes = { 'c', 'cpp', 'objc', 'objcpp', 'cuda' },
   root_markers = {
     '.clangd',
