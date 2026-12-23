@@ -49,7 +49,7 @@ ACTIONS = {
     "kill_window": _for_remote_window(actions.kill_window),  # window id
     "rename_tab": _for_remote_window(actions.rename_tab),  # window id, name
     "rename_workspace": _for_remote_window(actions.rename_window_workspace),  # window id, name
-    "mark_closed": lambda ws_id, win_id, address: actions.mark_closed(ws_id, win_id, hosts.Ssh(address)),
+    "mark_closed": lambda ws_id, win_id, address, exited: actions.mark_closed(ws_id, win_id, hosts.Ssh(address), exited),
 }
 
 

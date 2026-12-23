@@ -43,6 +43,11 @@ def parse_fzf_output(out: str, expect: tuple[str, ...] = ()) -> tuple[str | None
     return key, int(selected.split("\t", 1)[0])
 
 
+def _one_line(label: str) -> str:
+    """Flatten line breaks so one label cannot split into extra picker lines."""
+    return " ".join(label.splitlines())
+
+
 def choose(
     items: list[str], prompt: str, expect: tuple[str, ...] = (), header: str | None = None
 ) -> tuple[str | None, int] | None:
@@ -55,7 +60,7 @@ def choose(
         return None
     fz = fzf_bin()
     if fz:
-        feed = "\n".join(f"{i}\t{label}" for i, label in enumerate(items))
+        feed = "\n".join(f"{i}\t{_one_line(label)}" for i, label in enumerate(items))
         res = subprocess.run([fz, *fzf_args(prompt, expect, header)], input=feed, capture_output=True, text=True)
         if res.returncode != 0:  # 1: no match, 130: cancelled
             return None
@@ -65,8 +70,14 @@ def choose(
     if header:
         print(header)
     for i, label in enumerate(items, start=1):
-        print(f"  {i}. {label}")
-    raw = input(f"\n{prompt}number (blank to cancel): ").strip()
-    if not raw.isdigit() or not 1 <= int(raw) <= len(items):
+        print(f"  {i}. {_one_line(label)}")
+    try:
+        raw = input(f"\n{prompt}number (blank to cancel): ").strip()
+    except EOFError:
         return None
-    return (None, int(raw) - 1)
+    if not (raw.isascii() and raw.isdigit()):
+        return None
+    choice = int(raw)
+    if not 1 <= choice <= len(items):
+        return None
+    return (None, choice - 1)

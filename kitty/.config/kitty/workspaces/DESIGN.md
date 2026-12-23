@@ -190,6 +190,14 @@ startup. Restart kitty after changing either.
 - `workspace_watcher.py` is loaded for every window with `watcher workspace_watcher.py` in kitty.conf.
 - `on_close`: read the window's `kitty_workspace` and `kitty_window` user variables.
   If the window is in the file, set `state=detached` and save. If not (already killed), do nothing.
+- If the shell was left (`exit`, ctrl+d), the window is removed from the file instead, as cmd+w
+  does; an empty workspace is kept. zmx does not say why a session ended, so a session runs a
+  line of `sh` around the login shell (`hosts.session_command`). When the shell ends by itself,
+  that line sets one more user variable, `kitty_exited=<win-id>`, on the kitty window. It says
+  nothing after a hangup or kill signal, when zmx has died, or when the shell lasted less than 2
+  seconds, so windows lost to a reboot, a crash or a broken shell configuration stay in the
+  file. It works over ssh too. A session started before this existed has no such line: its
+  window is marked detached when its shell is left.
 - The kill kitten removes the window from the file before it closes the window,
   so the watcher's on_close finds nothing to change.
 - The watcher runs inside kitty's process. It may only import the pure
@@ -304,9 +312,9 @@ What works:
   3), so the result appears a moment after the key, and a failure is shown in kitty's error
   window. A new tab or split starts in the directory its source window was started in:
   kitty knows the directory ssh runs in on this machine, not the one the remote shell is in.
-  As on this machine, the window is opened first and recorded after. If recording fails (the
-  connection went), the window is open and not in the store; if zmx is missing there, the
-  window closes at once and is recorded as detached.
+  As on this machine, the window is recorded first and opened after. If recording fails (the
+  connection went), no window opens; if kitty cannot open it, the record is taken back; if
+  zmx is missing there, the window closes at once and is recorded as detached.
 - Closing a remote window (ctrl+s x, cmd+shift+w, or switching to another workspace) leaves
   its zmx session running and marks the window detached in the store of its machine, in the
   background. If the connection is closed by then, the window stays marked open there.
@@ -408,18 +416,23 @@ How this machine talks to a host (`hosts.Ssh`):
 
 ## Concurrency (v1)
 
-Kittens and the watcher both read and write the same file. The write is atomic,
-but a read-modify-write race is possible if two windows change at the same
-moment. Accepted for v1 for this machine's store, where kitty's own thread runs the key
-actions one after another; a lock file is the next step if it shows up.
+Kittens, the watcher, and the picker all read and write the same store files. Both
+`Local.exclusive()` and `Ssh.exclusive()` hold an advisory file lock (`fcntl.flock`) around
+read-modify-write updates, and writes use unique temporary files before atomic rename.
 
-For another machine's store it does show up: each action is a background process, and two
-new tabs in a row, or several windows closing together, run at the same time. So each of
-those actions holds a lock while it reads a workspace's file, changes it and writes it back
-(`Host.exclusive`). The lock is a file on this machine, beside the connection's socket:
-`~/.ssh/kws-<hash>.lock`. It orders the background actions of this machine, and the
-picker's rename, kill, prune and reattach. The picker does not take it when it opens or
-creates a workspace, and a kitty on a third machine changing the same store is not seen.
+Never call kitty while holding a lock. When a window closes, the watcher takes the local lock
+on kitty's UI thread. A picker that held it and waited for kitty's answer would wait for ever,
+and kitty with it. So an action changes the store under the lock, lets go of it, and only then
+calls kitty; if kitty refuses to open the window, the change is taken back.
+
+- Local lock: `$TMPDIR/kitty-workspaces-local-<hash of store dir>.lock`. It is waited for at
+  most 2 seconds, because kitty may be frozen meanwhile. After that the action fails with a
+  message. A close that could not be recorded leaves the window marked open, which is harmless:
+  whether a window is open is always read from kitty.
+- Remote lock: `~/.ssh/kws-<hash>.lock` on this machine, beside the connection's socket. It
+  orders the background actions of this machine, and the picker's rename, kill, prune and
+  reattach. The picker does not take it when it opens or creates a workspace, and a kitty on
+  a third machine changing the same store is not seen.
 
 ## Non-goals (v1)
 
@@ -435,8 +448,8 @@ pure logic, the argv of every kitty command, both transports of `_run()`, and ea
 file's `handle_result` against a fake `Boss`.
 
 The self-test (ctrl+s, w, t) runs against the live kitty: it has kitty run every key-bound
-kitten on a throwaway workspace, drives the cmd+n picker, runs the `ws_kill_workspace`,
-`ws_menu` and `ws_hosts` aliases from kitty.conf, and checks that an ordinary window is refused remote
+kitten on a throwaway workspace, drives the cmd+n picker, runs all four mapped aliases
+(`ws_kill_workspace`, `ws_menu`, `ws_open_workspace`, `ws_hosts`) from kitty.conf, and checks that an ordinary window is refused remote
 control. Those checks are for this machine: where the picker asks which machine a command is
 for, it answers "This machine". Afterwards it offers to test each saved remote host whose
 connection is open, and on "y" takes a throwaway workspace through its life there: create,
@@ -462,6 +475,5 @@ Not yet run live:
   So were a connection that is cut and one that goes silent, with windows open, and kitty
   quitting with remote windows open. A network that really drops (sleep, VPN) was not.
 - The kitty.conf key chords themselves: the self-test has kitty run the kitten files and
-  three of the four mapped aliases, but it does not press keys. It does not run
-  `ws_open_workspace` (ctrl+s, w, m).
+  all four mapped aliases, but it does not press keys.
 - `close_window` does not prompt when a zmx client is running.

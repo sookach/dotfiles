@@ -12,14 +12,17 @@ import re
 from dataclasses import asdict
 
 from .hosts import LOCAL, Host, HostError, ReadResult
-from .models import SCHEMA_VERSION, Tab, Window, Workspace
+from .models import SCHEMA_VERSION, STATE_DETACHED, STATE_OPEN, Tab, Window, Workspace
 
-_ID = re.compile(r"^(ws|tab|win)-[0-9a-f]{8}$")
+# Checked with fullmatch: `$` would also accept a trailing newline.
+_ID = re.compile(r"(ws|tab|win)-[0-9a-f]{8}")
+_STATES = (STATE_OPEN, STATE_DETACHED)
+_PLACEMENTS = ("vsplit", "hsplit")
 
 
 def validate_id(value: str) -> str:
     # Workspace IDs become filenames and window IDs become zmx session names.
-    if not _ID.match(value):
+    if not isinstance(value, str) or not _ID.fullmatch(value):
         raise ValueError(f"invalid id {value!r}")
     return value
 
@@ -32,31 +35,44 @@ def _file_name(ws_id: str) -> str:
     return f"{validate_id(ws_id)}.json"
 
 
+def _dict(value: object, what: str) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{what} is not an object")
+    return value
+
+
+def _list(value: object, what: str) -> list:
+    if not isinstance(value, list):
+        raise ValueError(f"{what} is not a list")
+    return value
+
+
 def _from_dict(d: dict) -> Workspace:
+    d = _dict(d, "workspace")
     version = d.get("version", SCHEMA_VERSION)
-    if version != SCHEMA_VERSION:
-        raise ValueError(f"unsupported workspace schema version {version}")
+    if type(version) is not int or version != SCHEMA_VERSION:
+        raise ValueError(f"unsupported workspace schema version {version!r}")
+    tabs = []
+    for raw_tab in _list(d.get("tabs", []), "tabs"):
+        t = _dict(raw_tab, "tab")
+        windows = []
+        for raw_win in _list(t.get("windows", []), "windows"):
+            w = _dict(raw_win, "window")
+            windows.append(
+                Window(
+                    id=w["id"],
+                    label=w["label"],
+                    cwd=w.get("cwd"),
+                    state=w.get("state", STATE_DETACHED),
+                    placement=w.get("placement"),
+                )
+            )
+        tabs.append(Tab(id=t["id"], label=t["label"], windows=windows))
     return Workspace(
         id=d["id"],
         label=d["label"],
         version=version,
-        tabs=[
-            Tab(
-                id=t["id"],
-                label=t["label"],
-                windows=[
-                    Window(
-                        id=w["id"],
-                        label=w["label"],
-                        cwd=w.get("cwd"),
-                        state=w.get("state", "detached"),
-                        placement=w.get("placement"),
-                    )
-                    for w in t.get("windows", [])
-                ],
-            )
-            for t in d.get("tabs", [])
-        ],
+        tabs=tabs,
     )
 
 
@@ -73,6 +89,12 @@ def _check(ws: Workspace, name: str) -> None:
     for win in windows:
         if win.cwd is not None and not isinstance(win.cwd, str):
             raise ValueError(f"cwd {win.cwd!r} is not a path")
+        if not isinstance(win.state, str) or win.state not in _STATES:
+            raise ValueError(f"state {win.state!r} is not valid")
+        if win.placement is not None and (
+            not isinstance(win.placement, str) or win.placement not in _PLACEMENTS
+        ):
+            raise ValueError(f"placement {win.placement!r} is not valid")
 
 
 def _parse(name: str, result: ReadResult) -> Workspace:
@@ -166,7 +188,7 @@ def load_open_ids(host: Host = LOCAL) -> list[str]:
         return []
     if not isinstance(ids, list):
         return []
-    return [x for x in ids if isinstance(x, str) and _ID.match(x)]
+    return [x for x in ids if isinstance(x, str) and _ID.fullmatch(x)]
 
 
 def _save_open_ids(ids: list[str], host: Host) -> None:

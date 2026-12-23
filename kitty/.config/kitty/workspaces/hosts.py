@@ -15,6 +15,7 @@ Pure Python, no kitty imports: the watcher loads this inside kitty's process. Se
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -27,12 +28,16 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import termios
+import time
 from pathlib import Path
 from typing import Iterator, Protocol, Union
 
 DEFAULT_STORE_DIR = "~/.local/share/kitty-workspaces"
 SSH_FALLBACK = "/usr/bin/ssh"
+LOCAL_LOCK_TIMEOUT = 2.0  # seconds to wait for the lock of this machine's store; kitty may be frozen meanwhile
+LOCAL_LOCK_POLL = 0.01  # seconds between two looks at that lock
 LOCAL_SH = "/bin/sh"  # this machine's sh, for the few lines a remote window runs around its ssh
 # The user's settings, beside this file, so that one copy in a dotfiles repository serves every
 # machine. Optional. Read on every use: a change needs no restart of kitty. Beside the real
@@ -41,6 +46,36 @@ CONFIG_FILE = Path(__file__).resolve().with_name("config.json")
 
 # What reading one file gave: its text, or the error that reading it raised.
 ReadResult = Union[str, OSError, ValueError]
+
+
+# What a zmx session runs: the user's login shell, as zmx would by itself, and after it a word
+# to kitty when the shell was left (`exit`, ctrl+d). zmx's own client ends with status 0 for
+# that, for a detach, for `zmx kill` and for a zmx that died, so it cannot tell them apart.
+# The word is a user variable of the kitty window, which the watcher reads when the window
+# closes. It is not sent when
+# - the shell was ended by a hangup, a kill or a termination signal (129, 137, 143);
+# - the terminal has gone, as it has when zmx dies first;
+# - the shell lasted less than SHELL_LEFT_SECONDS: one that cannot start must not empty the
+#   workspace that is being opened.
+# The trap keeps ctrl+c, pressed while the shell starts, from ending this script; the shell
+# itself is not affected by it.
+# One line, and no single quotes or doubled backslashes: it also goes through the login shell
+# of another machine (Ssh._attach_argv).
+_SESSION_SCRIPT = (
+    'trap : INT; s=$(date +%s); "${{SHELL:-/bin/sh}}" -l; c=$?; '
+    "case $c in 129|137|143) exit $c ;; esac; "
+    "[ -t 1 ] && [ $(( $(date +%s) - s )) -ge {least} ] && "
+    'printf "\\033]1337;SetUserVar={name}={value}\\007"; exit $c'
+)
+SHELL_LEFT_SECONDS = 2
+VAR_EXITED = "kitty_exited"  # that user variable: the window's own id, once its shell was left
+
+
+def session_command(win_id: str) -> list[str]:
+    """What `zmx attach <win_id>` runs if it has to create the session. zmx ignores it for a
+    session that is running."""
+    value = base64.b64encode(win_id.encode()).decode()  # the form kitty wants it in
+    return ["/bin/sh", "-c", _SESSION_SCRIPT.format(least=SHELL_LEFT_SECONDS, name=VAR_EXITED, value=value)]
 
 
 class HostError(OSError):
@@ -128,11 +163,18 @@ class Host(Protocol):
 
         It keeps two programs on this machine from losing each other's change to the store
         of that machine.
+
+        Never call kitty while holding it. kitty's own thread takes the lock of this machine's
+        store when a window closes, so a program that holds it and waits for kitty may wait
+        for a kitty that waits for the lock.
         """
 
     def zmx_argv(self, *args: str) -> list[str]:
         """The command line that runs `zmx <args>` on this machine and ends, for a caller
         that captures what it prints. A window uses attach_command."""
+
+    def check_zmx(self) -> None:
+        """Make sure zmx can be run on this machine. HostError if it cannot."""
 
     def attach_command(self, win_id: str, cwd: str | None) -> tuple[list[str], str | None]:
         """What a kitty window runs to attach to zmx session `win_id` on this machine.
@@ -166,7 +208,7 @@ class Local:
         return sorted(p.name for p in d.glob(pattern))
 
     def read(self, name: str) -> str:
-        with (self._dir() / name).open() as f:
+        with (self._dir() / name).open(encoding="utf-8") as f:
             return f.read()
 
     def read_many(self, pattern: str) -> list[tuple[str, ReadResult]]:
@@ -181,10 +223,17 @@ class Local:
     def write(self, name: str, text: str) -> None:
         path = self._dir() / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
-        with tmp.open("w") as f:
-            f.write(text)
-        os.replace(tmp, path)  # atomic: a crash never leaves a half-written file
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.replace(tmp, path)  # atomic: a crash never leaves a half-written file
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def delete(self, name: str) -> bool:
         path = self._dir() / name
@@ -193,11 +242,32 @@ class Local:
         path.unlink()
         return True
 
+    def _lock_path(self) -> Path:
+        digest = hashlib.sha256(str(self._dir().resolve()).encode("utf-8")).hexdigest()[:16]
+        return Path(tempfile.gettempdir()) / f"kitty-workspaces-local-{digest}.lock"
+
     @contextlib.contextmanager
     def exclusive(self) -> Iterator[None]:
-        # Nothing is held. Changes to this machine's store are quick and come from kitty's
-        # own thread or from the picker; the race that is left is accepted (DESIGN.md, Concurrency).
-        yield
+        """Serialize read-modify-write updates across local processes (kitty UI thread, picker, restore).
+
+        HostError if the lock is not free within LOCAL_LOCK_TIMEOUT: kitty's own thread waits
+        here too, and every window is frozen meanwhile. Holders only read and write one small
+        file, so a longer wait means that one of them hangs or was stopped.
+        """
+        lock = self._lock_path()
+        with open(lock, "a", encoding="utf-8") as held:
+            deadline = time.monotonic() + LOCAL_LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise HostError(
+                            f"the workspace store is in use by another program (its lock is {lock})"
+                        ) from None
+                    time.sleep(LOCAL_LOCK_POLL)
+            yield
 
     def zmx_argv(self, *args: str) -> list[str]:
         """The zmx that config.json names for this machine; without one, the zmx on PATH.
@@ -220,8 +290,12 @@ class Local:
                 )
         return [zmx, *args]
 
+    def check_zmx(self) -> None:
+        """Make sure zmx can be run on this machine. HostError if it cannot."""
+        self.zmx_argv()
+
     def attach_command(self, win_id: str, cwd: str | None) -> tuple[list[str], str | None]:
-        return self.zmx_argv("attach", win_id), cwd
+        return self.zmx_argv("attach", win_id, *session_command(win_id)), cwd
 
 
 LOCAL: Host = Local()
@@ -264,7 +338,7 @@ d=${{KITTY_WORKSPACES_DIR:-{store}}}
 cd "$d" 2>/dev/null || {{ printf "%s END\\n" "$B"; exit 0; }}
 for f in {pattern}; do
   [ -e "./$f" ] || continue
-  printf "%s FILE %s\\n" "$B" "$f"
+  printf "%s FILE %s\\n%s BODY\\n" "$B" "$f" "$B"
   if cat "./$f" 2>/dev/null; then s=ok; else s=unreadable; fi
   printf "\\n%s %s\\n" "$B" "$s"
 done
@@ -277,13 +351,14 @@ printf "%s END\\n" "$B"
 _WRITE_SCRIPT = """\
 d=${{KITTY_WORKSPACES_DIR:-{store}}}
 mkdir -p "$d" && cd "$d" || exit 1
-cat > ./{name}.tmp || exit 1
-if [ $(( $(wc -c < ./{name}.tmp) )) -ne {size} ]; then
-  rm -f ./{name}.tmp
+t=./.{name}.$$.tmp
+cat > "$t" || {{ rm -f "$t"; exit 1; }}
+if [ $(( $(wc -c < "$t") )) -ne {size} ]; then
+  rm -f "$t"
   echo "the file did not arrive whole" >&2
   exit 1
 fi
-mv ./{name}.tmp ./{name}
+mv "$t" ./{name}
 """
 
 # Removes one store file, and says in its last line whether it was there.
@@ -336,18 +411,47 @@ done
 """
 
 # Says in its last line whether zmx can be run there: a path must be a program, a bare name
-# must be on PATH.
+# must resolve to an executable file on PATH (not a shell builtin or keyword, which `command -v`
+# accepts even though `exec "$z"` cannot run it).
 _ZMX_CHECK_SCRIPT = """\
 z={zmx}
 case "$z" in
   */*) [ -f "$z" ] && [ -x "$z" ] ;;
-  *) command -v "$z" > /dev/null 2>&1 ;;
+  *)
+    found=1
+    if [ -n "$PATH" ]; then
+      p="$PATH:"
+      while [ -n "$p" ]; do
+        d=${{p%%:*}}
+        p=${{p#*:}}
+        [ -n "$d" ] || d=.
+        if [ -f "$d/$z" ] && [ -x "$d/$z" ]; then
+          found=0
+          break
+        fi
+      done
+    fi
+    [ "$found" -eq 0 ]
+    ;;
 esac && echo zmx-found || echo zmx-missing
 """
 
 
 def ssh_bin() -> str:
     return shutil.which("ssh") or SSH_FALLBACK
+
+
+_DOT_NAMES = frozenset({".", ".."})
+
+
+def _valid_name(name: str) -> bool:
+    """Whether `name` is a bare store file name: shell-safe and not `.` or `..`."""
+    return bool(_NAME.fullmatch(name)) and name not in _DOT_NAMES
+
+
+def _valid_pattern(pattern: str) -> bool:
+    """Whether `pattern` is a bare store file glob: shell-safe and not `.` or `..`."""
+    return bool(_PATTERN.fullmatch(pattern)) and pattern not in _DOT_NAMES
 
 
 def _parse_read_reply(data: bytes, token: str) -> list[tuple[str, ReadResult]]:
@@ -358,13 +462,20 @@ def _parse_read_reply(data: bytes, token: str) -> list[tuple[str, ReadResult]]:
         raise HostError("the reply was cut short")
     found: list[tuple[str, ReadResult]] = []
     # Whatever the remote login shell printed before the first marker (a banner) is ignored.
+    body_mark = b"\n" + mark + b" BODY\n"
     for chunk in data[: -len(end)].split(mark + b" FILE ")[1:]:
-        header, _, rest = chunk.partition(b"\n")
-        content, sep, status = rest.rpartition(b"\n" + mark + b" ")
+        content, sep, status = chunk.rpartition(b"\n" + mark + b" ")
         if not sep or status.strip() not in (b"ok", b"unreadable"):
             raise HostError("the reply was not in the expected form")
+        header, has_body, body = content.partition(body_mark)
+        if has_body:
+            content = body
+        else:
+            header, has_nl, content = content.partition(b"\n")
+            if not has_nl:
+                raise HostError("the reply was not in the expected form")
         name = header.decode("utf-8", "replace")
-        if not _NAME.fullmatch(name):
+        if not _valid_name(name):
             # Never show an odd name as it is: it ends up on the user's screen.
             found.append((re.sub(r"[^A-Za-z0-9_.-]", "?", name), ValueError("unexpected file name")))
         elif status.strip() == b"unreadable":
@@ -458,8 +569,15 @@ class Ssh:
         own %C, which changes with proxy options and so could differ between two commands."""
         return str(Path("~/.ssh").expanduser() / f"kws-{hashlib.sha256(self.address.encode()).hexdigest()[:16]}")
 
+    def _control_path_option(self) -> str:
+        """Format ControlPath for OpenSSH `-o`: escape `%` tokens and quote whitespace or quotes."""
+        value = self._control_path().replace("%", "%%")
+        if any(ch.isspace() or ch in "\"'\\" for ch in value):
+            value = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        return f"ControlPath={value}"
+
     def _ssh(self, *options: str) -> list[str]:
-        return [ssh_bin(), "-o", f"ControlPath={self._control_path()}", *options, "--", self.address]
+        return [ssh_bin(), "-o", self._control_path_option(), *options, "--", self.address]
 
     def connect(self) -> bool:
         """Open the shared connection: the login. True if the connection is open afterwards.
@@ -551,7 +669,7 @@ class Ssh:
         return done.stdout
 
     def read_many(self, pattern: str) -> list[tuple[str, ReadResult]]:
-        if not _PATTERN.fullmatch(pattern):
+        if not _valid_pattern(pattern):
             raise ValueError(f"not a file pattern: {pattern!r}")
         token = secrets.token_hex(16)
         store = DEFAULT_STORE_DIR.replace("~", "$HOME", 1)
@@ -562,7 +680,7 @@ class Ssh:
             raise HostError(f"{self.address}: {e}") from e
 
     def read(self, name: str) -> str:
-        if not _NAME.fullmatch(name):
+        if not _valid_name(name):
             raise ValueError(f"not a file name: {name!r}")
         found = dict(self.read_many(name))
         if name not in found:
@@ -572,7 +690,7 @@ class Ssh:
         return found[name]
 
     def write(self, name: str, text: str) -> None:
-        if not _NAME.fullmatch(name):
+        if not _valid_name(name):
             raise ValueError(f"not a file name: {name!r}")
         data = text.encode("utf-8")
         store = DEFAULT_STORE_DIR.replace("~", "$HOME", 1)
@@ -594,7 +712,7 @@ class Ssh:
             yield
 
     def delete(self, name: str) -> bool:
-        if not _NAME.fullmatch(name):
+        if not _valid_name(name):
             raise ValueError(f"not a file name: {name!r}")
         store = DEFAULT_STORE_DIR.replace("~", "$HOME", 1)
         reply = self._run(_DELETE_SCRIPT.format(store=store, name=name)).decode("utf-8", "replace")
@@ -657,7 +775,7 @@ class Ssh:
         # the session starts in the home directory, as it does when the directory is gone.
         usable = cwd and cwd.startswith("/") and _PLAIN.fullmatch(cwd)
         go = f'cd "{cwd}" 2> /dev/null; ' if usable else ""
-        script = f'{go}z={self._zmx_word()}; exec "$z" attach {win_id}'
+        script = f'{go}z={self._zmx_word()}; exec "$z" attach {win_id} {shlex.join(session_command(win_id))}'
         # -t: the kitty window is a terminal, so the session gets one on that machine too.
         return [*self._ssh("-t", *_REUSE), "sh -c " + shlex.quote(script)]
 
@@ -696,8 +814,9 @@ def saved() -> dict[str, str]:
     """
     try:
         data = json.loads(LOCAL.read(HOSTS_FILE))
-        if data.get("version", 1) != 1:
-            raise ValueError(f"unsupported version {data['version']!r}")
+        version = data.get("version", 1)
+        if type(version) is not int or version != 1:
+            raise ValueError(f"unsupported version {version!r}")
         entries = data["hosts"]
         for label, address in entries.items():
             if not isinstance(label, str) or not _LABEL.fullmatch(label):

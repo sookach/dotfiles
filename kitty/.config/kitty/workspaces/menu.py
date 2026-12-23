@@ -139,6 +139,8 @@ def _machine(ui: UI) -> hosts.Host | None:
 
 def _new_workspace(ui: UI, ctx: Ctx, machine: hosts.Host) -> None:
     """Ask for a name, then create the workspace on `machine` and open it. The caller made the machine ready."""
+    if not machine.address:
+        machine.check_zmx()
     name = ui.ask("Workspace name (blank for a default): ")
     if name is None:
         return

@@ -8,6 +8,7 @@ command line is built in hosts.py, because it depends on where the workspace liv
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from typing import Any
 
@@ -67,8 +68,17 @@ def workspace_vars(ws_id: str, win_id: str, host_address: str | None = None) -> 
     return linked
 
 
-def focus_argv(ws_id: str) -> list[str]:
-    return ["focus-window", "--match", f"var:{VAR_WORKSPACE}={ws_id}"]
+def focus_argv(ws_id: str, host_address: str | None = None) -> list[str]:
+    match = f"var:^{VAR_WORKSPACE}$=^{re.escape(ws_id)}$"
+    if host_address:
+        match = f"{match} and var:^{VAR_HOST}$=^{re.escape(host_address)}$"
+    else:
+        match = f"{match} and not var:^{VAR_HOST}$=.+"
+    return ["focus-window", "--match", match]
+
+
+def focus_window_argv(kitty_win_id: int) -> list[str]:
+    return ["focus-window", "--match", f"id:{kitty_win_id}"]
 
 
 def tab_match(kitty_win_id: int) -> str:
@@ -121,11 +131,16 @@ def window_cwd(state: list[dict[str, Any]], kitty_win_id: int) -> str | None:
     return None
 
 
-def windows_of_workspace(state: list[dict[str, Any]], ws_id: str) -> list[dict[str, Any]]:
+def windows_of_workspace(
+    state: list[dict[str, Any]], ws_id: str, host_address: str | None = None
+) -> list[dict[str, Any]]:
+    """Kitty windows belonging to `ws_id` on `host_address` (None: this machine)."""
+    target_host = host_address or None
     return [
         w
         for w in windows(state)
         if (w.get("user_vars") or {}).get(VAR_WORKSPACE) == ws_id
+        and ((w.get("user_vars") or {}).get(VAR_HOST) or None) == target_host
     ]
 
 
@@ -136,10 +151,10 @@ def open_window_map(state: list[dict[str, Any]], ws_id: str, host_address: str |
     The machine is part of the question: a workspace on another machine can carry the same id.
     """
     out: dict[str, int] = {}
-    for w in windows_of_workspace(state, ws_id):
+    for w in windows_of_workspace(state, ws_id, host_address):
         linked = w.get("user_vars") or {}
         win_id = linked.get(VAR_WINDOW)
-        if win_id and (linked.get(VAR_HOST) or None) == host_address:
+        if win_id:
             out[win_id] = w["id"]
     return out
 

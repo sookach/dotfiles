@@ -8,6 +8,7 @@ The store and zmx are those of the machine the window's workspace lives on (host
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 from typing import Any
 
@@ -44,23 +45,37 @@ def _launch_zmx_window(
     )
 
 
-def _kill_zmx(win_id: str, host: Host = LOCAL) -> None:
-    """End a zmx session. A failure is ignored: a non-zero exit, a zmx that cannot be found
-    or started, or one that does not finish in time. The callers go on to close the kitty window.
+def _kill_zmx(win_ids: str | list[str], host: Host = LOCAL) -> None:
+    """End one or more zmx sessions in a single call. A failure is ignored: a non-zero exit,
+    a zmx that cannot be found or started, or one that does not finish in time. The callers go
+    on to close the kitty window(s).
 
     window_kill.py calls this on kitty's UI thread, so kitty is frozen while `zmx kill` runs.
     The timeout caps that at ZMX_KILL_TIMEOUT seconds; it does not make the call asynchronous.
     (For a workspace on another machine the whole action runs in a background process.)
     """
+    ids = [win_ids] if isinstance(win_ids, str) else list(win_ids)
+    if not ids:
+        return
     try:
-        subprocess.run(host.zmx_argv("kill", win_id), capture_output=True, text=True, timeout=ZMX_KILL_TIMEOUT)
+        subprocess.run(host.zmx_argv("kill", *ids), capture_output=True, text=True, timeout=ZMX_KILL_TIMEOUT)
     except (subprocess.TimeoutExpired, OSError):
         pass
 
 
+def _next_default_label(host: Host = LOCAL) -> str:
+    """Default `workspace N` label starting at count + 1, advancing past any existing name."""
+    existing = storage.list_all(host)
+    used = {w.label for w in existing}
+    n = len(existing) + 1
+    while f"workspace {n}" in used:
+        n += 1
+    return f"workspace {n}"
+
+
 def create_workspace(label: str | None = None, host: Host = LOCAL) -> Workspace:
     """A new workspace with one shell window, stored on `host`. The caller opens it (the picker's New workspace)."""
-    ws = ops.new_workspace(label=label or f"workspace {len(storage.list_all(host)) + 1}")
+    ws = ops.new_workspace(label=label or _next_default_label(host))
     win = ops.add_window(ws, label="shell", cwd=None)
     ops.set_state(ws, win.id, STATE_DETACHED)  # not open until open_workspace succeeds
     storage.save(ws, host)
@@ -106,8 +121,9 @@ def new_window(
                 # window starts where its source window was started, on the other machine.
                 source = ops.find_window(ws, cur_win) if ws is not None and cur_win else None
                 cwd = source[1].cwd if source else None
+        created = ws is None
         if ws is None:
-            ws = ops.new_workspace(label=f"workspace {len(storage.list_all(host)) + 1}")
+            ws = ops.new_workspace(label=_next_default_label(host))
             where = "tab"  # nothing to split from yet
 
         tab_id = None
@@ -124,6 +140,11 @@ def new_window(
             tab_id=tab_id,
             placement=where if where != "tab" else None,
         )
+        storage.save(ws, host)
+        if host.address is None:
+            storage.add_open_id(ws.id)  # for startup restore, which cannot log in to another machine
+    # kitty is called only now, without the lock (Host.exclusive).
+    try:
         if where == "tab":
             match = kc.tab_match(kitty_win_id) if kitty_win_id is not None else None
             _launch_zmx_window("tab", ws.id, win.id, cwd, match, "shell", host=host)
@@ -131,8 +152,26 @@ def new_window(
             _launch_zmx_window(
                 "window", ws.id, win.id, cwd, kc.tab_match(kitty_win_id), None, location=where, host=host
             )
-        storage.save(ws, host)
+    except Exception:
+        with contextlib.suppress(Exception):  # the launch's own error is the one to report
+            _forget_window(ws.id, win.id, host, created)
+        raise
     return ws.id
+
+
+def _forget_window(ws_id: str, win_id: str, host: Host, with_workspace: bool) -> None:
+    """Undo the record of a window that did not open; also of its workspace, if that was made for it."""
+    with host.exclusive():
+        ws = storage.load(ws_id, host)
+        if ws is None:
+            return
+        ops.remove_window(ws, win_id)
+        if with_workspace and not ws.tabs:
+            storage.delete(ws_id, host)
+            if host.address is None:
+                storage.remove_open_id(ws_id)
+        else:
+            storage.save(ws, host)
 
 
 def kill_window(kitty_win_id: int) -> bool:
@@ -159,24 +198,24 @@ def kill_workspace(ws_id: str, anchor: int | None, host: Host = LOCAL) -> int:
     sees nothing to detach when the kitty windows close. The anchor closes last, since
     the picker overlay may be running over it.
     """
+    # Asked before the lock is taken (Host.exclusive), and before anything is deleted: if kitty
+    # does not answer, nothing has happened yet.
+    open_map = kc.open_window_map(kr.ls(), ws_id, host.address)
     with host.exclusive():
         ws = storage.load(ws_id, host)
         if ws is None:
             raise KeyError(ws_id)
-        state = kr.ls()
-        open_map = kc.open_window_map(state, ws_id, host.address)
         storage.delete(ws_id, host)
     if host.address is None:
         storage.remove_open_id(ws_id)  # the list for startup restore: this machine's workspaces only
-    for tab in ws.tabs:
-        for win in tab.windows:
-            _kill_zmx(win.id, host)
+    win_ids = [win.id for tab in ws.tabs for win in tab.windows]
+    _kill_zmx(win_ids, host)
     for kid in open_map.values():
         if kid != anchor:
             kr.run_close(kid)
     if anchor is not None and anchor in open_map.values():
         kr.run_close(anchor)
-    return sum(len(t.windows) for t in ws.tabs)
+    return len(win_ids)
 
 
 def close_workspace_window(anchor: int) -> int:
@@ -190,12 +229,21 @@ def close_workspace_window(anchor: int) -> int:
         return 0
     # A workspace on another machine: its windows are only closed here. The watcher sees
     # each one close and has it marked detached there, in the background.
-    on_this_machine = not kc.window_var(state, anchor, kc.VAR_HOST)
-    ws = storage.load(ws_id) if on_this_machine else None
+    anchor_host = kc.window_var(state, anchor, kc.VAR_HOST) or None
+    on_this_machine = anchor_host is None
+    ws: Workspace | None = None
+    if on_this_machine:
+        try:
+            ws = storage.load(ws_id)
+        except storage.StoreError:
+            # A damaged store file must not block closing the workspace window;
+            # leave the file untouched, remove it from _open.json, and close its windows.
+            ws = None
     mine = [
         w
         for w in kc.os_window_windows(state, anchor)
         if (w.get("user_vars") or {}).get(kc.VAR_WORKSPACE) == ws_id
+        and ((w.get("user_vars") or {}).get(kc.VAR_HOST) or None) == anchor_host
     ]
     if ws is not None:
         for w in mine:
@@ -203,7 +251,7 @@ def close_workspace_window(anchor: int) -> int:
             if win_id:
                 ops.set_state(ws, win_id, STATE_DETACHED)
         storage.save(ws)
-    if on_this_machine:
+    if on_this_machine and len(mine) == len(kc.windows_of_workspace(state, ws_id, None)):
         storage.remove_open_id(ws_id)
     # Anchor last: it may be the window the kitten runs in.
     for w in sorted(mine, key=lambda w: w.get("id") == anchor):
@@ -298,12 +346,19 @@ def prune_window(ws_id: str, win_id: str, host: Host = LOCAL) -> None:
     _kill_zmx(win_id, host)
 
 
-def mark_closed(ws_id: str, win_id: str, host: Host = LOCAL) -> bool:
-    """Called by the watcher when a kitty window closes: the window is detached, not killed."""
+def mark_closed(ws_id: str, win_id: str, host: Host = LOCAL, exited: bool = False) -> bool:
+    """Called by the watcher when a kitty window closes: the window is detached, not killed.
+
+    `exited`: its shell was left (`exit`, ctrl+d), so there is nothing to come back to. The
+    window is then removed, as cmd+w removes one. The workspace is kept, also when it is empty.
+    """
     with host.exclusive():
         ws = storage.load(ws_id, host)
         if ws is None or ops.find_window(ws, win_id) is None:
             return False  # already removed (killed) or unknown
-        ops.set_state(ws, win_id, STATE_DETACHED)
+        if exited:
+            ops.remove_window(ws, win_id)
+        else:
+            ops.set_state(ws, win_id, STATE_DETACHED)
         storage.save(ws, host)
     return True

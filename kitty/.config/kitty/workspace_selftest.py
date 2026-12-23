@@ -61,9 +61,21 @@ def ws_windows(ws_id: str) -> list[dict]:
     return kc.windows_of_workspace(kr.ls(), ws_id)
 
 
+def local_sessions() -> set[str]:
+    """The names of the zmx sessions running on this machine.
+
+    HostError if they cannot be listed: taken for "none are running", that would make a
+    check that sessions have ended pass. (zmx lists nothing and succeeds when there are none.)
+    """
+    done = subprocess.run(LOCAL.zmx_argv("list", "--short"), capture_output=True, text=True, timeout=30)
+    if done.returncode != 0:
+        why = (done.stderr.strip().splitlines() or [f"status {done.returncode}"])[-1]
+        raise hosts.HostError(f"this machine: the zmx sessions could not be listed: {why}")
+    return set(done.stdout.split())
+
+
 def zmx_alive(win_id: str) -> bool:
-    out = subprocess.run(LOCAL.zmx_argv("list", "--short"), capture_output=True, text=True).stdout
-    return any(win_id in line for line in out.splitlines())
+    return win_id in local_sessions()
 
 
 def store_states(ws_id: str) -> list[str]:
@@ -326,6 +338,17 @@ def check_kittens() -> None:
         check("kittens: window_kill.py ends the zmx session", bool(split_session) and wait_for(lambda: not zmx_alive(split_session)),
               f"session {split_session!r}")
 
+        before = {w["id"] for w in ws_windows(ws.id)}
+        run_kitten("new_window.py", "vsplit", on=first)
+        wait_for(lambda: len(ws_windows(ws.id)) == 3)
+        left = next((w["id"] for w in ws_windows(ws.id) if w["id"] not in before), None)
+        time.sleep(hosts.SHELL_LEFT_SECONDS + 1)  # a shell that ends sooner counts as one that could not start
+        if left is not None:
+            type_into(left, "exit")
+        check("a window whose shell was left with `exit` is removed from the store",
+              left is not None and wait_for(lambda: len(ws_windows(ws.id)) == 2 and [len(t.windows) for t in stored(ws.id).tabs] == [1, 1]),
+              f"have {len(ws_windows(ws.id))} windows; stored tabs {[len(t.windows) for t in stored(ws.id).tabs]}")
+
         run_kitten("close_workspace_window.py", on=first)
         check("kittens: close_workspace_window.py closes the workspace's windows",
               wait_for(lambda: not ws_windows(ws.id)), f"have {len(ws_windows(ws.id))}")
@@ -396,10 +419,11 @@ def check_error_message(me: int) -> None:
 
 
 def check_picker_commands() -> None:
-    """Three of the `ws_*` aliases that kitty.conf maps to keys, run by kitty the way the key runs them.
+    """All four `ws_*` aliases that kitty.conf maps to keys, run by kitty the way the key runs them.
 
     ctrl+s, w, k (ws_kill_workspace): kills a throwaway workspace through the picker.
     cmd+k (ws_menu): the command menu opens.
+    ctrl+s, w, m (ws_open_workspace): the workspace list opens.
     ctrl+s, w, h (ws_hosts): the list of remote hosts opens. Nothing is picked, so no host is contacted.
 
     The kill list holds every real workspace too. The throwaway is chosen by its label, never
@@ -434,6 +458,11 @@ def check_picker_commands() -> None:
         kr._run(["action", "ws_menu"])
         menu = new_window_showing(before, "command>")
         check("picker commands: ws_menu opens the command menu", menu is not None, "no menu appeared")
+
+        close_new_windows(before)
+        kr._run(["action", "ws_open_workspace"])
+        ws_list = new_window_showing(before, "workspace>")
+        check("picker commands: ws_open_workspace opens the workspace list", ws_list is not None, "no workspace list appeared")
 
         close_new_windows(before)
         kr._run(["action", "ws_hosts"])
@@ -486,8 +515,12 @@ def run() -> int | None:
         # 1. open: tabs appear in this OS window, tagged with user variables
         result = kr.open_workspace(ws, anchor=None, new_os_window=True)
         check("open: returns 'opened'", result == "opened", result)
-        check("open: windows appear with kitty_workspace user var", wait_for(lambda: len(ws_windows(ws.id)) >= 1))
-        first = ws_windows(ws.id)[0]["id"]
+        opened = wait_for(lambda: len(ws_windows(ws.id)) >= 1)
+        check("open: windows appear with kitty_workspace user var", opened)
+        open_windows = ws_windows(ws.id) if opened else []
+        if not open_windows:
+            return me
+        first = open_windows[0]["id"]
         check("open: store marks the window open", store_states(ws.id) == [STATE_OPEN], str(store_states(ws.id)))
 
         # 1b. tab targeting: actions land in the source window's tab even when another tab shares its id
@@ -500,7 +533,10 @@ def run() -> int | None:
               f"have {len(ws_windows(ws.id))}")
 
         # 3. detach: closing a window (cmd+w) must mark it detached via the watcher
-        target = ws_windows(ws.id)[-1]
+        open_windows = ws_windows(ws.id)
+        if not open_windows:
+            return me
+        target = open_windows[-1]
         target_win = target["user_vars"]["kitty_window"]
         kr.run_close(target["id"])
         check("detach: watcher marks the closed window detached",
@@ -518,7 +554,10 @@ def run() -> int | None:
         check("reattach: the chosen window is back", wait_for(lambda: len(ws_windows(ws.id)) == 3))
 
         # 5. close workspace window (cmd+shift+w): detaches all, leaves the store entry
-        anchor_win = ws_windows(ws.id)[0]["id"]
+        open_windows = ws_windows(ws.id)
+        if not open_windows:
+            return me
+        anchor_win = open_windows[0]["id"]
         closed = actions.close_workspace_window(anchor_win)
         check("close workspace window: closes the workspace's three windows", closed == 3, f"closed={closed}")
         check("close workspace window: all detached in store",
@@ -527,13 +566,17 @@ def run() -> int | None:
         check("close workspace window: workspace kept in store", storage.load(ws.id) is not None)
 
         # 6. reopen, then kill: zmx sessions end, windows close, store entry deleted
-        kr.open_workspace(storage.load(ws.id), anchor=None, new_os_window=True)
+        before_kill = storage.load(ws.id)
+        kr.open_workspace(before_kill, anchor=None, new_os_window=True)
         check("reopen after close: three windows", wait_for(lambda: len(ws_windows(ws.id)) == 3))
-        ids = [w["user_vars"]["kitty_window"] for w in ws_windows(ws.id)]
+        ids = list(dict.fromkeys([
+            *([w.id for t in before_kill.tabs for w in t.windows] if before_kill else []),
+            *(w["user_vars"]["kitty_window"] for w in ws_windows(ws.id)),
+        ]))
         n = actions.kill_workspace(ws.id, anchor=me)
         check("kill: reports three windows", n == 3, f"n={n}")
         check("kill: kitty windows closed", wait_for(lambda: not ws_windows(ws.id)))
-        check("kill: zmx sessions ended", wait_for(lambda: not any(zmx_alive(i) for i in ids)))
+        check("kill: zmx sessions ended", bool(ids) and wait_for(lambda: not any(zmx_alive(i) for i in ids)))
         check("kill: store entry deleted", storage.load(ws.id) is None)
     finally:
         # Cleanup, whatever happened above.
@@ -592,7 +635,7 @@ def remote_sessions(host: hosts.Ssh) -> set[str]:
 
 def remote_windows(ws_id: str, address: str) -> list[dict]:
     """The kitty windows of a workspace on the host at `address`."""
-    return [w for w in ws_windows(ws_id) if (w.get("user_vars") or {}).get(kc.VAR_HOST) == address]
+    return kc.windows_of_workspace(kr.ls(), ws_id, address)
 
 
 def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
@@ -617,7 +660,17 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
         return
 
     def there():  # the workspace as its machine's store holds it now
-        return storage.load(ws.id, host)
+        stored = storage.load(ws.id, host)
+        if stored is not None:
+            for tab in stored.tabs:
+                for win in tab.windows:
+                    if win.id and win.id not in started:
+                        started.append(win.id)
+        return stored
+
+    def tab_counts() -> list[int] | None:
+        stored = there()
+        return [len(t.windows) for t in stored.tabs] if stored else None
 
     def states() -> list[str]:
         stored = there()
@@ -633,7 +686,10 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
         return not set(names) & remote_sessions(host)
 
     ws = actions.create_workspace(f"selftest-remote-{os.getpid()}", host)
-    started: list[str] = []  # the session of every window opened here, for the cleanup
+    # Every session opened here, for the cleanup. Seeded with the workspace's initial window
+    # before open_workspace() runs, so cleanup still knows it if the connection drops between
+    # launching the window and saving the store entry.
+    started: list[str] = [w.id for t in ws.tabs for w in t.windows]
     try:
         result = kr.open_workspace(ws, anchor=None, new_os_window=True, host=host)
         opened = result == "opened" and wait_for(lambda: len(windows()) == 1, REMOTE_WAIT)
@@ -642,17 +698,21 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
             return
         first = windows()[0]
         first_session = first["user_vars"][kc.VAR_WINDOW]
-        started.append(first_session)
+        if first_session not in started:
+            started.append(first_session)
         check(say + "it is stored on the host, marked open, and not on this machine",
               states() == [STATE_OPEN] and storage.load(ws.id) is None, f"there: {states()}; here: {storage.load(ws.id) is not None}")
         check(say + "its zmx session runs on the host", wait_for(lambda: running(first_session), REMOTE_WAIT), f"session {first_session}")
 
         run_kitten("new_window.py", "vsplit", on=first["id"])
         split_opened = wait_for(lambda: len(windows()) == 2, REMOTE_WAIT)
-        started += [w["user_vars"][kc.VAR_WINDOW] for w in windows() if w["id"] != first["id"]]
-        split_made = split_opened and wait_for(lambda: [len(t.windows) for t in there().tabs] == [2], REMOTE_WAIT)
-        check(say + "the split key adds a window and records it on the host, in the background", split_made,
-              f"windows: {len(windows())}; stored tabs: {[len(t.windows) for t in there().tabs]}")
+        for w in windows():
+            name = (w.get("user_vars") or {}).get(kc.VAR_WINDOW)
+            if w["id"] != first["id"] and name and name not in started:
+                started.append(name)
+        split_made = split_opened and wait_for(lambda: tab_counts() == [2], REMOTE_WAIT)
+        detail = "" if split_made else f"windows: {len(windows())}; stored tabs: {tab_counts()}"
+        check(say + "the split key adds a window and records it on the host, in the background", split_made, detail)
         if not split_made:
             return
         split = next(w for w in windows() if w["id"] != first["id"])
@@ -678,21 +738,45 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
         # failed: with the connection gone the first two cannot work, and the windows that
         # wait here can still be closed.
         try:
-            if storage.load(ws.id, host) is not None:
+            for w in windows():
+                name = (w.get("user_vars") or {}).get(kc.VAR_WINDOW)
+                if name and name not in started:
+                    started.append(name)
+        except Exception:
+            pass
+        try:
+            if there() is not None:
                 actions.kill_workspace(ws.id, me, host)
                 print(f"cleanup: killed the leftover selftest workspace on {host.address}")
         except Exception as e:
             print(f"cleanup failed on {host.address}, remove by hand: the workspace {ws.id} ({e})")
         try:
-            # A split that opened and was never recorded is not ended by killing the workspace.
+            # Any session that survived killing the workspace (an unrecorded split, or a kill that failed).
             left = sorted(set(started) & remote_sessions(host))
-            for name in left:
-                subprocess.run(host.zmx_argv("kill", name), capture_output=True, text=True, timeout=30)
-            if left:
-                print(f"cleanup: ended {len(left)} leftover zmx session(s) on {host.address}")
         except Exception as e:
             if started:
                 print(f"cleanup failed on {host.address}, end by hand there: zmx kill {' '.join(started)} ({e})")
+        else:
+            ended_count = 0
+            failed: list[str] = []
+            reasons: list[str] = []
+            for name in left:
+                try:
+                    done = subprocess.run(host.zmx_argv("kill", name), capture_output=True, text=True, timeout=30)
+                    if done.returncode != 0:
+                        why = (done.stderr.strip().splitlines() or [f"status {done.returncode}"])[-1]
+                        failed.append(name)
+                        reasons.append(why)
+                    else:
+                        ended_count += 1
+                except Exception as e:
+                    failed.append(name)
+                    reasons.append(str(e))
+            if ended_count:
+                print(f"cleanup: ended {ended_count} leftover zmx session(s) on {host.address}")
+            if failed:
+                why = "; ".join(dict.fromkeys(reasons))
+                print(f"cleanup failed on {host.address}, end by hand there: zmx kill {' '.join(failed)} ({why})")
         for w in windows():
             try:
                 kr.run_close(w["id"])

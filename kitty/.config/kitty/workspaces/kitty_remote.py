@@ -74,7 +74,10 @@ def _run(args: list[str]) -> str:
             # Same wording as the subprocess path, so callers can match on either.
             raise RuntimeError(f"kitten @ {' '.join(args[:2])} failed: {e}") from e
         return out if isinstance(out, str) else ""
-    res = subprocess.run([kc.kitten_bin(), "@", *args], capture_output=True, text=True, pass_fds=_control_fds())
+    try:
+        res = subprocess.run([kc.kitten_bin(), "@", *args], capture_output=True, text=True, pass_fds=_control_fds())
+    except OSError as e:
+        raise RuntimeError(f"kitten @ {' '.join(args[:2])} failed: {e}") from e
     if res.returncode != 0:
         raise RuntimeError(
             f"kitten @ {' '.join(args[:2])} failed: {res.stderr.strip() or res.stdout.strip()}"
@@ -156,11 +159,19 @@ def run_close(kitty_win_id: int) -> None:
 
 
 def run_set_tab_title(kitty_win_id: int, title: str) -> None:
-    _run(["set-tab-title", "--match", kc.tab_match(kitty_win_id), title])
+    args = ["set-tab-title", "--match", kc.tab_match(kitty_win_id)]
+    if title.startswith("-"):
+        args.append("--")
+    args.append(title)
+    _run(args)
 
 
-def run_focus_workspace(ws_id: str) -> None:
-    _run(kc.focus_argv(ws_id))
+def run_focus_workspace(ws_id: str, host_address: str | None = None) -> None:
+    _run(kc.focus_argv(ws_id, host_address))
+
+
+def run_focus_window(kitty_win_id: int) -> None:
+    _run(kc.focus_window_argv(kitty_win_id))
 
 
 # ---- opening workspaces -------------------------------------------------------
@@ -191,6 +202,14 @@ def _launch_win(
     return kid
 
 
+def _mark_detached(ws_id: str, win_id: str, host: Host) -> None:
+    """Undo the mark of a window that was recorded as open and then did not open."""
+    with host.exclusive():
+        ws = storage.load(ws_id, host)
+        if ws is not None and set_state(ws, win_id, STATE_DETACHED):
+            storage.save(ws, host)
+
+
 def reattach_window(ws_id: str, win_id: str, host: Host = LOCAL) -> str:
     """Put one detached window back in its workspace's open OS window. The workspace is stored on `host`.
 
@@ -212,12 +231,19 @@ def reattach_window(ws_id: str, win_id: str, host: Host = LOCAL) -> str:
         if found is None:
             raise KeyError(win_id)
         tab, win = found
-        beside = [open_map[w.id] for w in tab.windows if w.id in open_map]
+        set_state(ws, win_id, STATE_OPEN)
+        storage.save(ws, host)
+    # kitty is called only now, without the lock (Host.exclusive).
+    beside = [open_map[w.id] for w in tab.windows if w.id in open_map]
+    try:
         if beside:
             _launch_win(ws, tab.label, win, "window", kc.tab_match(beside[0]), location=win.placement or "vsplit", host=host)
         else:
             _launch_win(ws, tab.label, win, "tab", kc.tab_match(next(iter(open_map.values()))), host=host)
-        storage.save(ws, host)
+    except Exception:
+        with contextlib.suppress(Exception):  # the launch's own error is the one to report
+            _mark_detached(ws_id, win_id, host)
+        raise
     return "reattached"
 
 
@@ -246,8 +272,16 @@ def open_workspace(
     if not any(tab.windows for tab in ws.tabs):
         ops.add_window(ws, label="shell", cwd=None)  # emptied workspace: give it a shell
 
-    if kc.windows_of_workspace(state, ws.id):
-        run_focus_workspace(ws.id)
+    existing = kc.windows_of_workspace(state, ws.id, host.address)
+    if existing:
+        if host.address is None and not any(
+            (w.get("user_vars") or {}).get(kc.VAR_WORKSPACE) == ws.id
+            and (w.get("user_vars") or {}).get(kc.VAR_HOST)
+            for w in kc.windows(state)
+        ):
+            run_focus_workspace(ws.id)
+        else:
+            run_focus_window(existing[0]["id"])
         if close_anchor and anchor is not None:
             run_close(anchor)
         if close_window is not None:
@@ -258,15 +292,18 @@ def open_workspace(
         raise RuntimeError("no window to open the workspace into")
 
     old_ws_id = kc.current_workspace_id(state, anchor) if anchor is not None else None
-    # Only this OS window's windows of the old workspace are switched out. Its windows
-    # in other OS windows are left alone.
+    old_host = (kc.window_var(state, anchor, kc.VAR_HOST) or None) if anchor is not None else None
+    target_host = host.address or None
+    # Only this OS window's windows of the old workspace (on the same host) are switched out.
+    # Its windows in other OS windows, or twins on another host, are left alone.
     old_windows = (
         [
             w
             for w in kc.os_window_windows(state, anchor)
             if (w.get("user_vars") or {}).get(kc.VAR_WORKSPACE) == old_ws_id
+            and ((w.get("user_vars") or {}).get(kc.VAR_HOST) or None) == old_host
         ]
-        if old_ws_id and old_ws_id != ws.id and anchor is not None
+        if old_ws_id and (old_ws_id != ws.id or old_host != target_host) and anchor is not None
         else []
     )
 
@@ -295,15 +332,22 @@ def open_workspace(
     if old_ws_id and old_windows:
         # A workspace of another machine is only closed here. The watcher sees each window
         # close and has it marked detached there, in the background.
-        on_this_machine = not kc.window_var(state, anchor, kc.VAR_HOST)
-        old = storage.load(old_ws_id) if on_this_machine else None
+        on_this_machine = old_host is None
+        old: Workspace | None = None
+        if on_this_machine:
+            try:
+                old = storage.load(old_ws_id)
+            except storage.StoreError:
+                # A damaged store file must not block switching away to another workspace;
+                # leave the file untouched, remove it from _open.json, and close its windows.
+                old = None
         if old is not None:
             for kw in old_windows:
                 win_id = (kw.get("user_vars") or {}).get(kc.VAR_WINDOW)
                 if win_id:
                     set_state(old, win_id, STATE_DETACHED)
             storage.save(old)
-        if on_this_machine and len(old_windows) == len(kc.windows_of_workspace(state, old_ws_id)):
+        if on_this_machine and len(old_windows) == len(kc.windows_of_workspace(state, old_ws_id, None)):
             storage.remove_open_id(old_ws_id)  # nothing of it is left open anywhere
         for kw in sorted(old_windows, key=lambda w: w.get("id") == anchor):
             run_close(kw["id"])
