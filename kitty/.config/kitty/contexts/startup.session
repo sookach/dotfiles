@@ -1,5 +1,5 @@
-# kitty startup session for workspace restore. Opt-in: see kitty.conf, `startup_session`.
-# The kitten opens each workspace that was open last time in its own OS window, then exits.
+# kitty startup session for context restore. Opt-in: see kitty.conf, `startup_session`.
+# The kitten opens each context that was open last time in its own OS window, then exits.
 # It drives kitty with `kitten @`, so its window is launched with --allow-remote-control.
 # In a session file kitty expands ~ in --cwd but not in the program's own arguments, so the
 # window starts in the config directory and the file is named without a path.

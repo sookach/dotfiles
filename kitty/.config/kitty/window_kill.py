@@ -1,4 +1,4 @@
-"""cmd+w and ctrl+s shift+x: remove this window from its workspace, kill its zmx session, close it. See DESIGN.md.
+"""cmd+w and ctrl+s shift+x: remove this window from its context, kill its zmx session, close it. See DESIGN.md.
 
 Runs inside kitty with no overlay window (DESIGN.md, "Control path").
 """
@@ -15,8 +15,8 @@ if _HERE not in sys.path:  # kittens may not have their own dir on sys.path
 
 from kittens.tui.handler import result_handler  # noqa: E402
 
-from workspaces import actions  # noqa: E402
-from workspaces.kitten_util import run_in_kitty  # noqa: E402
+from contexts import actions  # noqa: E402
+from contexts.kitten_util import run_in_kitty  # noqa: E402
 
 
 def main(args: list[str]) -> str:

@@ -1,4 +1,4 @@
-"""New zmx-backed window in the current workspace. See DESIGN.md.
+"""New zmx-backed window in the current context. See DESIGN.md.
 
 Bindings:
     cmd+t       kitten new_window.py
@@ -20,8 +20,8 @@ if _HERE not in sys.path:  # kittens may not have their own dir on sys.path
 
 from kittens.tui.handler import result_handler  # noqa: E402
 
-from workspaces import actions, kitty_cmd  # noqa: E402
-from workspaces.kitten_util import run_in_kitty  # noqa: E402
+from contexts import actions, kitty_cmd  # noqa: E402
+from contexts.kitten_util import run_in_kitty  # noqa: E402
 
 
 def main(args: list[str]) -> str:
@@ -32,5 +32,5 @@ def main(args: list[str]) -> str:
 @result_handler(no_ui=True)
 def handle_result(args: list[str], answer: str, target_window_id: int, boss) -> None:
     where = kitty_cmd.placement_from_args(args)
-    run_in_kitty(boss, target_window_id, "New workspace window", lambda win: actions.new_window(win, where=where),
+    run_in_kitty(boss, target_window_id, "New context window", lambda win: actions.new_window(win, where=where),
                  remote=("new_window", where))

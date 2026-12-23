@@ -1,10 +1,10 @@
-"""Runs one workspace action as a background process of kitty. See DESIGN.md, "Control path".
+"""Runs one context action as a background process of kitty. See DESIGN.md, "Control path".
 
-For a window whose workspace is on another machine. kitty must never wait for another
+For a window whose context is on another machine. kitty must never wait for another
 machine: every window would freeze meanwhile. So a key pressed in such a window makes kitty
 start this file in the background and carry on (kitten_util.run_in_kitty), and so does a
-window closing (workspace_watcher.py). The work is the same as for a workspace on this
-machine, workspaces/actions.py, with the other machine reached over its shared ssh
+window closing (context_watcher.py). The work is the same as for a context on this
+machine, contexts/actions.py, with the other machine reached over its shared ssh
 connection. kitty starts the process with `--allow-remote-control`, so it can open and close
 windows. For a window that closed, the watcher starts it without that: recording the close
 needs nothing from kitty.
@@ -24,10 +24,10 @@ _HERE = os.environ.get("KITTY_CONFIG_DIRECTORY") or os.path.expanduser("~/.confi
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from workspaces import actions, hosts, kitty_cmd, kitty_remote  # noqa: E402
+from contexts import actions, hosts, kitty_cmd, kitty_remote  # noqa: E402
 
 def _for_remote_window(action):
-    """`action` for the window a key was pressed in, a window of a workspace on another machine.
+    """`action` for the window a key was pressed in, a window of a context on another machine.
 
     This runs a moment after the key. If the window has closed since, or is not such a
     window, nothing is done: the action would otherwise treat it as a window of this machine.
@@ -48,8 +48,8 @@ ACTIONS = {
     "new_window": _for_remote_window(actions.new_window),  # window id, "tab" | "vsplit" | "hsplit"
     "kill_window": _for_remote_window(actions.kill_window),  # window id
     "rename_tab": _for_remote_window(actions.rename_tab),  # window id, name
-    "rename_workspace": _for_remote_window(actions.rename_window_workspace),  # window id, name
-    "mark_closed": lambda ws_id, win_id, address, exited: actions.mark_closed(ws_id, win_id, hosts.Ssh(address), exited),
+    "rename_context": _for_remote_window(actions.rename_window_context),  # window id, name
+    "mark_closed": lambda ctx_id, win_id, address, exited: actions.mark_closed(ctx_id, win_id, hosts.Ssh(address), exited),
 }
 
 
@@ -73,7 +73,7 @@ def main(args: list[str]) -> int:
         ACTIONS[name](*arguments)
         return 0
     except Exception as e:
-        print(f"workspaces: {title or name}: {e}", file=sys.stderr)
+        print(f"contexts: {title or name}: {e}", file=sys.stderr)
         if title:
             try:
                 kitty_remote.show_error(title, str(e))

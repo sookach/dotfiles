@@ -1,10 +1,10 @@
-"""The picker's command menu: every workspace command, in one place. See DESIGN.md.
+"""The picker's command menu: every context command, in one place. See DESIGN.md.
 
-Each command is a function taking a UI and a Ctx. The UI (choose / ask / confirm / say) is
+Each command is a function taking a UI and a Caller. The UI (choose / ask / confirm / say) is
 injected, so the logic is testable without a terminal. The real UI is default_ui().
 
-Base menu commands: select, new_workspace, rename_workspace, kill_workspace, new_tab,
-split_right, split_down, rename_tab, kill_window, close_workspace_window, detached, hosts.
+Base menu commands: select, new_context, rename_context, kill_context, new_tab,
+split_right, split_down, rename_tab, kill_window, close_context_window, detached, hosts.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import Callable
 from . import actions, hosts, storage
 from . import kitty_remote as kr
 from .choose import choose as terminal_choose
-from .models import STATE_DETACHED, Workspace
+from .models import STATE_DETACHED, Context
 
 
 @dataclass
@@ -27,7 +27,7 @@ class UI:
 
 
 @dataclass
-class Ctx:
+class Caller:
     anchor: int | None  # the window the user came from
     self_id: int | None  # the picker's own window (closed when a command finishes)
 
@@ -53,14 +53,14 @@ def default_ui() -> UI:
     return UI(choose=terminal_choose, ask=ask, confirm=confirm, say=say)
 
 
-def ws_label(ws: Workspace) -> str:
-    windows = [w for t in ws.tabs for w in t.windows]
+def ctx_label(ctx: Context) -> str:
+    windows = [w for t in ctx.tabs for w in t.windows]
     detached = sum(1 for w in windows if w.state == STATE_DETACHED)
-    return f"{ws.label}  ({len(ws.tabs)} tabs, {len(windows)} windows, {detached} detached)"
+    return f"{ctx.label}  ({len(ctx.tabs)} tabs, {len(windows)} windows, {detached} detached)"
 
 
 def _skipped(problems: list[str]) -> str | None:
-    """The notice shown above a workspace list when some store files could not be read."""
+    """The notice shown above a context list when some store files could not be read."""
     return "\n".join(f"skipped {p}" for p in problems) or None
 
 
@@ -69,39 +69,39 @@ def _on(machine: hosts.Host) -> str:
     return f" on {machine.address}" if machine.address else ""
 
 
-def _pick_workspace(ui: UI, prompt: str, machine: hosts.Host) -> Workspace | None:
-    workspaces, problems = storage.scan(machine)
-    if not workspaces and problems:
+def _pick_context(ui: UI, prompt: str, machine: hosts.Host) -> Context | None:
+    contexts, problems = storage.scan(machine)
+    if not contexts and problems:
         # A failure, so that the picker keeps its tab open until the message has been read.
-        raise storage.StoreError("no readable workspaces.\n" + _skipped(problems))
-    if not workspaces:
-        ui.say(f"No workspaces{_on(machine)} yet.")
+        raise storage.StoreError("no readable contexts.\n" + _skipped(problems))
+    if not contexts:
+        ui.say(f"No contexts{_on(machine)} yet.")
         return None
-    picked = ui.choose([ws_label(w) for w in workspaces], prompt, header=_skipped(problems))
-    return None if picked is None else workspaces[picked[1]]
+    picked = ui.choose([ctx_label(w) for w in contexts], prompt, header=_skipped(problems))
+    return None if picked is None else contexts[picked[1]]
 
 
-# ---- workspace commands -------------------------------------------------------
+# ---- context commands -------------------------------------------------------
 
 
-def cmd_select(ui: UI, ctx: Ctx) -> None:
-    workspaces, problems = storage.scan()
+def cmd_select(ui: UI, caller: Caller) -> None:
+    contexts, problems = storage.scan()
     picked = ui.choose(
-        ["New workspace"] + [ws_label(w) for w in workspaces], "workspace> ", header=_skipped(problems)
+        ["New context"] + [ctx_label(w) for w in contexts], "context> ", header=_skipped(problems)
     )
     if picked is None:
         return
     if picked[1] == 0:
-        return cmd_new_workspace(ui, ctx)
-    ws = workspaces[picked[1] - 1]
-    result = kr.open_workspace(ws, ctx.anchor, close_window=ctx.self_id)
-    ui.say(f"{result}: {ws.label}")
+        return cmd_new_context(ui, caller)
+    ctx = contexts[picked[1] - 1]
+    result = kr.open_context(ctx, caller.anchor, close_window=caller.self_id)
+    ui.say(f"{result}: {ctx.label}")
 
 
-def cmd_new_workspace(ui: UI, ctx: Ctx) -> None:
+def cmd_new_context(ui: UI, caller: Caller) -> None:
     machine = _machine(ui)
     if machine is not None:
-        _new_workspace(ui, ctx, machine)
+        _new_context(ui, caller, machine)
 
 
 def _where(ui: UI) -> hosts.Host | None:
@@ -111,7 +111,7 @@ def _where(ui: UI) -> hosts.Host | None:
     """
     try:
         saved = hosts.saved()
-    except ValueError as e:  # a damaged list of hosts must not stop a workspace on this machine
+    except ValueError as e:  # a damaged list of hosts must not stop a context on this machine
         ui.say(f"Remote hosts are not offered: {e}")
         return hosts.LOCAL
     if not saved:
@@ -127,7 +127,7 @@ def _machine(ui: UI) -> hosts.Host | None:
     """Which machine a command is for (_where), ready to be used; None if cancelled.
 
     Another machine is logged in to if need be, and asked whether its zmx can be run: finding
-    out half way would leave a workspace deleted with its sessions still running. The rename
+    out half way would leave a context deleted with its sessions still running. The rename
     needs no zmx and is stopped too; the message says where to name zmx for that machine.
     """
     machine = _where(ui)
@@ -137,88 +137,88 @@ def _machine(ui: UI) -> hosts.Host | None:
     return machine
 
 
-def _new_workspace(ui: UI, ctx: Ctx, machine: hosts.Host) -> None:
-    """Ask for a name, then create the workspace on `machine` and open it. The caller made the machine ready."""
+def _new_context(ui: UI, caller: Caller, machine: hosts.Host) -> None:
+    """Ask for a name, then create the context on `machine` and open it. The caller made the machine ready."""
     if not machine.address:
         machine.check_zmx()
-    name = ui.ask("Workspace name (blank for a default): ")
+    name = ui.ask("Context name (blank for a default): ")
     if name is None:
         return
-    ws = actions.create_workspace(name or None, machine)
-    result = kr.open_workspace(ws, ctx.anchor, close_window=ctx.self_id, host=machine)
-    ui.say(f"{result}: {ws.label}")
+    ctx = actions.create_context(name or None, machine)
+    result = kr.open_context(ctx, caller.anchor, close_window=caller.self_id, host=machine)
+    ui.say(f"{result}: {ctx.label}")
 
 
-def cmd_rename_workspace(ui: UI, ctx: Ctx) -> None:
+def cmd_rename_context(ui: UI, caller: Caller) -> None:
     machine = _machine(ui)
-    ws = _pick_workspace(ui, "rename> ", machine) if machine is not None else None
-    if ws is None:
+    ctx = _pick_context(ui, "rename> ", machine) if machine is not None else None
+    if ctx is None:
         return
-    name = ui.ask(f"New name for '{ws.label}'{_on(machine)}: ")
+    name = ui.ask(f"New name for '{ctx.label}'{_on(machine)}: ")
     if name:
-        actions.rename_workspace(ws.id, name, machine)
+        actions.rename_context(ctx.id, name, machine)
         ui.say(f"renamed to {name}")
 
 
-def cmd_kill_workspace(ui: UI, ctx: Ctx) -> None:
+def cmd_kill_context(ui: UI, caller: Caller) -> None:
     machine = _machine(ui)
-    ws = _pick_workspace(ui, "kill> ", machine) if machine is not None else None
-    if ws is None:
+    ctx = _pick_context(ui, "kill> ", machine) if machine is not None else None
+    if ctx is None:
         return
-    windows = sum(len(t.windows) for t in ws.tabs)
-    if ui.confirm(f"Kill '{ws.label}'{_on(machine)} and end its {windows} zmx session(s)?"):
-        actions.kill_workspace(ws.id, ctx.anchor, machine)
+    windows = sum(len(t.windows) for t in ctx.tabs)
+    if ui.confirm(f"Kill '{ctx.label}'{_on(machine)} and end its {windows} zmx session(s)?"):
+        actions.kill_context(ctx.id, caller.anchor, machine)
 
 
 # ---- window and tab commands (act on the window the user came from) -------------
 
 
-def cmd_new_tab(ui: UI, ctx: Ctx) -> None:
-    actions.new_window(ctx.require_anchor(), where="tab")
+def cmd_new_tab(ui: UI, caller: Caller) -> None:
+    actions.new_window(caller.require_anchor(), where="tab")
 
 
-def cmd_split_right(ui: UI, ctx: Ctx) -> None:
-    actions.new_window(ctx.require_anchor(), where="vsplit")
+def cmd_split_right(ui: UI, caller: Caller) -> None:
+    actions.new_window(caller.require_anchor(), where="vsplit")
 
 
-def cmd_split_down(ui: UI, ctx: Ctx) -> None:
-    actions.new_window(ctx.require_anchor(), where="hsplit")
+def cmd_split_down(ui: UI, caller: Caller) -> None:
+    actions.new_window(caller.require_anchor(), where="hsplit")
 
 
-def cmd_rename_tab(ui: UI, ctx: Ctx) -> None:
+def cmd_rename_tab(ui: UI, caller: Caller) -> None:
     name = ui.ask("Tab name: ")
     if name:
-        actions.rename_tab(ctx.require_anchor(), name)
+        actions.rename_tab(caller.require_anchor(), name)
 
 
-def cmd_kill_window(ui: UI, ctx: Ctx) -> None:
-    actions.kill_window(ctx.require_anchor())
+def cmd_kill_window(ui: UI, caller: Caller) -> None:
+    actions.kill_window(caller.require_anchor())
 
 
-def cmd_close_workspace_window(ui: UI, ctx: Ctx) -> None:
-    closed = actions.close_workspace_window(ctx.require_anchor())
+def cmd_close_context_window(ui: UI, caller: Caller) -> None:
+    closed = actions.close_context_window(caller.require_anchor())
     if closed == 0:
-        ui.say("This window is not in a workspace.")
+        ui.say("This window is not in a context.")
 
 
 # ---- detached windows ---------------------------------------------------------
 
 
-def cmd_detached(ui: UI, ctx: Ctx) -> None:
+def cmd_detached(ui: UI, caller: Caller) -> None:
     machine = _machine(ui)
     if machine is None:
         return
-    workspaces, problems = storage.scan(machine)
-    items = actions.detached_windows(kr.ls(), machine, workspaces)
+    contexts, problems = storage.scan(machine)
+    items = actions.detached_windows(kr.ls(), machine, contexts)
     if not items and problems:
         # A failure, so that the picker keeps its tab open until the message has been read.
-        raise storage.StoreError("no detached windows in the readable workspaces.\n" + _skipped(problems))
+        raise storage.StoreError("no detached windows in the readable contexts.\n" + _skipped(problems))
     if not items:
         ui.say(f"No detached windows{_on(machine)}.")
         return
     labels = [
-        f"{it['ws_label']} / {it['tab_label']} / {it['win_id']}"
-        + ("" if it["ws_open"] else "  [workspace closed]")
+        f"{it['ctx_label']} / {it['tab_label']} / {it['win_id']}"
+        + ("" if it["ctx_open"] else "  [context closed]")
         for it in items
     ]
     picked = ui.choose(labels, "detached> ", expect=("ctrl-x", "f3"), header=_skipped(problems))
@@ -232,22 +232,22 @@ def cmd_detached(ui: UI, ctx: Ctx) -> None:
     it = items[index]
     if key == "ctrl-x":
         if ui.confirm(f"End the zmx session for {it['win_id']}{_on(machine)}?"):
-            actions.prune_window(it["ws_id"], it["win_id"], machine)
+            actions.prune_window(it["ctx_id"], it["win_id"], machine)
             ui.say("pruned")
         return
-    if not it["ws_open"]:
+    if not it["ctx_open"]:
         how = "Open it from Remote hosts first" if machine.address else "Select it first"
-        ui.say(f"'{it['ws_label']}' isn't open. {how}, then reattach.")
+        ui.say(f"'{it['ctx_label']}' isn't open. {how}, then reattach.")
         return
-    kr.reattach_window(it["ws_id"], it["win_id"], machine)
-    ui.say(f"reattached into {it['ws_label']}")
+    kr.reattach_window(it["ctx_id"], it["win_id"], machine)
+    ui.say(f"reattached into {it['ctx_label']}")
 
 
 def _prune_all(ui: UI, items: list[dict], machine: hosts.Host) -> None:
     failed = []
     for it in items:
         try:
-            actions.prune_window(it["ws_id"], it["win_id"], machine)
+            actions.prune_window(it["ctx_id"], it["win_id"], machine)
         except Exception as e:
             failed.append(f"{it['win_id']}: {e}")
     ui.say(f"pruned {len(items) - len(failed)} of {len(items)}")
@@ -258,14 +258,14 @@ def _prune_all(ui: UI, items: list[dict], machine: hosts.Host) -> None:
         raise RuntimeError(f"{len(failed)} of {len(items)} could not be pruned")
 
 
-# ---- workspaces on other machines ---------------------------------------------
+# ---- contexts on other machines ---------------------------------------------
 #
-# A remote host can be added and connected to, and workspaces on it can be created and opened.
-# Rename workspace, Kill workspace and Detached windows (above) ask which machine they are for,
+# A remote host can be added and connected to, and contexts on it can be created and opened.
+# Rename context, Kill context and Detached windows (above) ask which machine they are for,
 # once a host is saved (DESIGN.md, Remote hosts).
 
 
-def cmd_hosts(ui: UI, ctx: Ctx) -> None:
+def cmd_hosts(ui: UI, caller: Caller) -> None:
     saved = hosts.saved()
     labels = sorted(saved, key=str.lower)
     machines = [hosts.Ssh(saved[label]) for label in labels]
@@ -277,25 +277,25 @@ def cmd_hosts(ui: UI, ctx: Ctx) -> None:
         ["Add a host"] + lines,
         "host> ",
         expect=("ctrl-x",),
-        header="Enter: connect and list workspaces. ctrl-x: forget the host.",
+        header="Enter: connect and list contexts. ctrl-x: forget the host.",
     )
     if picked is None:
         return
     key, index = picked
     if index == 0:
         if key is None:  # ctrl-x on this row forgets nothing
-            _add_host(ui, ctx)
+            _add_host(ui, caller)
         return
     label, machine = labels[index - 1], machines[index - 1]
     if key == "ctrl-x":
-        if ui.confirm(f"Forget '{label}'? Its workspaces stay on {machine.address}."):
+        if ui.confirm(f"Forget '{label}'? Its contexts stay on {machine.address}."):
             machine.disconnect()
             hosts.remove(label)
         return
-    _remote_workspaces(ui, ctx, label, machine)
+    _remote_contexts(ui, caller, label, machine)
 
 
-def _add_host(ui: UI, ctx: Ctx) -> None:
+def _add_host(ui: UI, caller: Caller) -> None:
     label = ui.ask("Name for the host (for example: devbox): ")
     if not label:
         return
@@ -303,7 +303,7 @@ def _add_host(ui: UI, ctx: Ctx) -> None:
     if not address:
         return
     hosts.add(label, address)
-    _remote_workspaces(ui, ctx, label, hosts.Ssh(address))
+    _remote_contexts(ui, caller, label, hosts.Ssh(address))
 
 
 def _connect(ui: UI, machine: hosts.Ssh) -> None:
@@ -331,56 +331,56 @@ def _connect(ui: UI, machine: hosts.Ssh) -> None:
         raise hosts.HostError(f"could not connect to {machine.address}")
 
 
-def _remote_workspaces(ui: UI, ctx: Ctx, label: str, machine: hosts.Ssh) -> None:
-    """The workspaces stored on a remote host: open one, or start a new one there."""
+def _remote_contexts(ui: UI, caller: Caller, label: str, machine: hosts.Ssh) -> None:
+    """The contexts stored on a remote host: open one, or start a new one there."""
     _connect(ui, machine)
-    workspaces, problems = storage.scan(machine)
+    contexts, problems = storage.scan(machine)
     picked = ui.choose(
-        [f"New workspace on {label}"] + [ws_label(w) for w in workspaces], f"{label}> ", header=_skipped(problems)
+        [f"New context on {label}"] + [ctx_label(w) for w in contexts], f"{label}> ", header=_skipped(problems)
     )
     if picked is None:
         return
     machine.check_zmx()  # a window whose zmx is missing closes the moment it opens
     if picked[1] == 0:
-        return _new_workspace(ui, ctx, machine)
-    ws = workspaces[picked[1] - 1]
-    result = kr.open_workspace(ws, ctx.anchor, close_window=ctx.self_id, host=machine)
-    ui.say(f"{result}: {ws.label}")
+        return _new_context(ui, caller, machine)
+    ctx = contexts[picked[1] - 1]
+    result = kr.open_context(ctx, caller.anchor, close_window=caller.self_id, host=machine)
+    ui.say(f"{result}: {ctx.label}")
 
 
 # ---- the menu -----------------------------------------------------------------
 
-COMMANDS: dict[str, tuple[str, Callable[[UI, Ctx], None]]] = {
-    "select": ("Select workspace", cmd_select),
-    "new_workspace": ("New workspace", cmd_new_workspace),
-    "rename_workspace": ("Rename workspace", cmd_rename_workspace),
-    "kill_workspace": ("Kill workspace", cmd_kill_workspace),
+COMMANDS: dict[str, tuple[str, Callable[[UI, Caller], None]]] = {
+    "select": ("Select context", cmd_select),
+    "new_context": ("New context", cmd_new_context),
+    "rename_context": ("Rename context", cmd_rename_context),
+    "kill_context": ("Kill context", cmd_kill_context),
     "new_tab": ("New tab", cmd_new_tab),
     "split_right": ("Split right", cmd_split_right),
     "split_down": ("Split down", cmd_split_down),
     "rename_tab": ("Rename tab", cmd_rename_tab),
     "kill_window": ("Kill this window", cmd_kill_window),
-    "close_workspace_window": ("Close workspace window", cmd_close_workspace_window),
+    "close_context_window": ("Close context window", cmd_close_context_window),
     "detached": ("Detached windows (reattach or prune)", cmd_detached),
-    "hosts": ("Remote hosts (add, connect, open workspaces)", cmd_hosts),
+    "hosts": ("Remote hosts (add, connect, open contexts)", cmd_hosts),
 }
 BASE_MENU = [
     "select",
-    "new_workspace",
-    "rename_workspace",
-    "kill_workspace",
+    "new_context",
+    "rename_context",
+    "kill_context",
     "new_tab",
     "split_right",
     "split_down",
     "rename_tab",
     "kill_window",
-    "close_workspace_window",
+    "close_context_window",
     "detached",
     "hosts",
 ]
 
 
-def run(command: str | None, ctx: Ctx, ui: UI) -> bool:
+def run(command: str | None, caller: Caller, ui: UI) -> bool:
     """Run one command, or the base menu when `command` is None. Returns False on a failure."""
     try:
         if command is None:
@@ -391,7 +391,7 @@ def run(command: str | None, ctx: Ctx, ui: UI) -> bool:
         if command not in COMMANDS:
             ui.say(f"Unknown command {command!r}. Known: {', '.join(COMMANDS)}.")
             return False
-        COMMANDS[command][1](ui, ctx)
+        COMMANDS[command][1](ui, caller)
         return True
     except Exception as e:
         ui.say(f"Failed: {e}")

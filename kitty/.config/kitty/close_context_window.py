@@ -1,4 +1,4 @@
-"""cmd+shift+w: close this workspace's windows in this OS window (detached, not killed). See DESIGN.md.
+"""cmd+shift+w: close this context's windows in this OS window (detached, not killed). See DESIGN.md.
 
 Runs inside kitty with no overlay window (DESIGN.md, "Control path").
 """
@@ -15,8 +15,8 @@ if _HERE not in sys.path:  # kittens may not have their own dir on sys.path
 
 from kittens.tui.handler import result_handler  # noqa: E402
 
-from workspaces import actions  # noqa: E402
-from workspaces.kitten_util import run_in_kitty  # noqa: E402
+from contexts import actions  # noqa: E402
+from contexts.kitten_util import run_in_kitty  # noqa: E402
 
 
 def main(args: list[str]) -> str:
@@ -25,10 +25,10 @@ def main(args: list[str]) -> str:
 
 
 def _close(kitty_win_id: int) -> None:
-    if actions.close_workspace_window(kitty_win_id) == 0:
-        raise ValueError("This window is not in a workspace.")
+    if actions.close_context_window(kitty_win_id) == 0:
+        raise ValueError("This window is not in a context.")
 
 
 @result_handler(no_ui=True)
 def handle_result(args: list[str], answer: str, target_window_id: int, boss) -> None:
-    run_in_kitty(boss, target_window_id, "Close workspace window", _close)
+    run_in_kitty(boss, target_window_id, "Close context window", _close)

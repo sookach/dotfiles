@@ -1,10 +1,10 @@
-"""Where a workspace lives: the machine that runs its zmx sessions and keeps its store files.
+"""Where a context lives: the machine that runs its zmx sessions and keeps its store files.
 
 Everything that depends on that machine goes through a Host: reading and writing store
 files (storage.py) and the command line for zmx. There are two kinds:
 
 - Local, the machine kitty runs on.
-- Ssh, another machine, reached through one shared ssh connection. Workspaces there can be
+- Ssh, another machine, reached through one shared ssh connection. Contexts there can be
   listed, created, opened, changed and deleted.
 
 This module also keeps the list of remote hosts the user has added (on this machine), and
@@ -34,7 +34,8 @@ import time
 from pathlib import Path
 from typing import Iterator, Protocol, Union
 
-DEFAULT_STORE_DIR = "~/.local/share/kitty-workspaces"
+DEFAULT_STORE_DIR = "~/.local/share/kitty-contexts"
+OLD_STORE_DIR = "~/.local/share/kitty-workspaces"  # copied once, by _IMPORT_SCRIPT
 SSH_FALLBACK = "/usr/bin/ssh"
 LOCAL_LOCK_TIMEOUT = 2.0  # seconds to wait for the lock of this machine's store; kitty may be frozen meanwhile
 LOCAL_LOCK_POLL = 0.01  # seconds between two looks at that lock
@@ -56,7 +57,7 @@ ReadResult = Union[str, OSError, ValueError]
 # - the shell was ended by a hangup, a kill or a termination signal (129, 137, 143);
 # - the terminal has gone, as it has when zmx dies first;
 # - the shell lasted less than SHELL_LEFT_SECONDS: one that cannot start must not empty the
-#   workspace that is being opened.
+#   context that is being opened.
 # The trap keeps ctrl+c, pressed while the shell starts, from ending this script; the shell
 # itself is not affected by it.
 # One line, and no single quotes or doubled backslashes: it also goes through the login shell
@@ -129,10 +130,10 @@ def configured_zmx(machine: str) -> str | None:
 
 
 class Host(Protocol):
-    """What the package needs from the machine a workspace lives on.
+    """What the package needs from the machine a context lives on.
 
     The file operations are relative to that machine's store directory and take a bare file
-    name such as `ws-7f3a1c2b.json`, never a path. They raise OSError on failure:
+    name such as `ctx-7f3a1c2b.json`, never a path. They raise OSError on failure:
     FileNotFoundError when the file is not there, HostError when the machine cannot be used.
     Callers decide what a failure means.
     """
@@ -187,7 +188,7 @@ class Host(Protocol):
 class Local:
     """The machine kitty runs on.
 
-    KITTY_WORKSPACES_DIR overrides the store directory (the tests and the self-test harness
+    KITTY_CONTEXTS_DIR overrides the store directory (the tests and the self-test harness
     use it). It is read on every call, so a test can change it after import.
 
     Files are read and written with Python's default text encoding, as they were before this
@@ -197,7 +198,13 @@ class Local:
     address = None
 
     def _dir(self) -> Path:
-        return Path(os.environ.get("KITTY_WORKSPACES_DIR") or DEFAULT_STORE_DIR).expanduser()
+        chosen = os.environ.get("KITTY_CONTEXTS_DIR")
+        store = Path(chosen or DEFAULT_STORE_DIR).expanduser()
+        if not chosen and not store.exists() and Path(OLD_STORE_DIR).expanduser().is_dir():
+            done = subprocess.run([LOCAL_SH, "-c", _IMPORT_SCRIPT], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if done.returncode != 0:
+                raise HostError(f"the contexts in {OLD_STORE_DIR} could not be copied to {store}: {done.stderr.strip()}")
+        return store
 
     def names(self, pattern: str) -> list[str]:
         """File names in the store directory that match a glob pattern, sorted."""
@@ -244,7 +251,7 @@ class Local:
 
     def _lock_path(self) -> Path:
         digest = hashlib.sha256(str(self._dir().resolve()).encode("utf-8")).hexdigest()[:16]
-        return Path(tempfile.gettempdir()) / f"kitty-workspaces-local-{digest}.lock"
+        return Path(tempfile.gettempdir()) / f"kitty-contexts-local-{digest}.lock"
 
     @contextlib.contextmanager
     def exclusive(self) -> Iterator[None]:
@@ -264,7 +271,7 @@ class Local:
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
                         raise HostError(
-                            f"the workspace store is in use by another program (its lock is {lock})"
+                            f"the context store is in use by another program (its lock is {lock})"
                         ) from None
                     time.sleep(LOCAL_LOCK_POLL)
             yield
@@ -327,14 +334,41 @@ _PLAIN = re.compile(r"[^'\"$`\\\x00-\x1f\x7f]+")
 # overrides a proxy from the user's ssh config).
 _REUSE = ("-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=false")
 
+# Contexts were called workspaces until 2026-12, and their files were in another directory with
+# another prefix. The first use of the new store on a machine copies them over; the old
+# directory is left as it was. The copy is made beside the new directory and moved into place
+# whole, so a copy that is cut short starts over the next time. zmx sessions are not affected:
+# they are named after windows. LC_ALL: a damaged file may hold bytes that are not text.
+# Runs under sh, on this machine and (in the scripts below) on another: see there for what it
+# may not contain.
+_IMPORT_SCRIPT = """\
+old="$HOME/.local/share/kitty-workspaces"
+new="$HOME/.local/share/kitty-contexts"
+if [ -z "$KITTY_CONTEXTS_DIR" ] && [ -d "$old" ] && [ ! -e "$new" ]; then
+  t="$new.$$.tmp"
+  mkdir "$t" || exit 1
+  for f in "$old"/ws-*.json "$old"/_open.json "$old"/hosts.json; do
+    [ -e "$f" ] || continue
+    n=${f##*/}
+    case "$n" in
+      ws-*) i=${n#ws-}; i=${i%.json}; n="ctx-$i.json"; e="/.id.: *.ws-$i/s/ws-$i/ctx-$i/" ;;
+      _open.json) e="s/ws-/ctx-/g" ;;
+      *) e="" ;;
+    esac
+    LC_ALL=C sed -e "$e" "$f" > "$t/$n" || cp "$f" "$t/$n" || { rm -rf "$t"; exit 1; }
+  done
+  if [ -e "$new" ]; then rm -rf "$t"; else mv "$t" "$new" || exit 1; fi
+fi
+"""
+
 # Runs on the remote machine under its `sh`. It prints every matching store file between
 # marker lines built from a random token (B), so file contents cannot be mistaken for a marker.
 # The store directory is the one Local uses, on that machine.
 # No single quotes and no doubled backslashes: the script is sent inside single quotes, and
 # the remote login shell (sh, bash, zsh or fish) has to pass it to `sh` unchanged.
-_READ_SCRIPT = """\
+_READ_SCRIPT = _IMPORT_SCRIPT.replace("{", "{{").replace("}", "}}") + """\
 B={token}
-d=${{KITTY_WORKSPACES_DIR:-{store}}}
+d=${{KITTY_CONTEXTS_DIR:-{store}}}
 cd "$d" 2>/dev/null || {{ printf "%s END\\n" "$B"; exit 0; }}
 for f in {pattern}; do
   [ -e "./$f" ] || continue
@@ -348,8 +382,8 @@ printf "%s END\\n" "$B"
 
 # Replaces one store file with the text on stdin. The text goes to a temporary file first and
 # is counted, so a connection that drops half way leaves the old file as it was.
-_WRITE_SCRIPT = """\
-d=${{KITTY_WORKSPACES_DIR:-{store}}}
+_WRITE_SCRIPT = _IMPORT_SCRIPT.replace("{", "{{").replace("}", "}}") + """\
+d=${{KITTY_CONTEXTS_DIR:-{store}}}
 mkdir -p "$d" && cd "$d" || exit 1
 t=./.{name}.$$.tmp
 cat > "$t" || {{ rm -f "$t"; exit 1; }}
@@ -362,8 +396,8 @@ mv "$t" ./{name}
 """
 
 # Removes one store file, and says in its last line whether it was there.
-_DELETE_SCRIPT = """\
-d=${{KITTY_WORKSPACES_DIR:-{store}}}
+_DELETE_SCRIPT = _IMPORT_SCRIPT.replace("{", "{{").replace("}", "}}") + """\
+d=${{KITTY_CONTEXTS_DIR:-{store}}}
 if [ -e "$d/{name}" ]; then
   rm "$d/{name}" && echo file-removed
 else
@@ -371,7 +405,7 @@ else
 fi
 """
 
-# What a window of a remote workspace runs, under this machine's sh. "$@" is the ssh command
+# What a window of a remote context runs, under this machine's sh. "$@" is the ssh command
 # that attaches to the window's session. ssh ends with 255 when it is the connection that
 # failed, and with 0 when the shell there is left or the session is killed. After a 255 the
 # window stays: it says so, waits until the shared connection is open again, and attaches
@@ -567,7 +601,7 @@ class Ssh:
     def _control_path(self) -> str:
         """The socket of the shared connection. Derived from the address by us, not by ssh's
         own %C, which changes with proxy options and so could differ between two commands."""
-        return str(Path("~/.ssh").expanduser() / f"kws-{hashlib.sha256(self.address.encode()).hexdigest()[:16]}")
+        return str(Path("~/.ssh").expanduser() / f"kctx-{hashlib.sha256(self.address.encode()).hexdigest()[:16]}")
 
     def _control_path_option(self) -> str:
         """Format ControlPath for OpenSSH `-o`: escape `%` tokens and quote whitespace or quotes."""
@@ -699,7 +733,7 @@ class Ssh:
     @contextlib.contextmanager
     def exclusive(self) -> Iterator[None]:
         """Actions for another machine run in background processes, several at a time: two
-        new tabs in a row, or many windows closing at once. Each reads the workspace's file
+        new tabs in a row, or many windows closing at once. Each reads the context's file
         and writes it back, and without this the last one to write would undo the others.
 
         The lock is a file on this machine, beside the connection's socket. It orders the
@@ -785,12 +819,12 @@ class Ssh:
         # The socket is looked for first: a window that waits then starts no program to find out.
         check = f"[ -e {shlex.quote(self._control_path())} ] && {shlex.join(self._ssh('-O', 'check'))} > /dev/null 2>&1"
         lost = (
-            f"\n[workspaces] The connection to {self.address} is gone. The session keeps running on that machine.\n"
+            f"\n[contexts] The connection to {self.address} is gone. The session keeps running on that machine.\n"
             "Connect again from the picker's Remote hosts, and this window attaches to it again.\n"
             "ctrl+c closes this window."
         )
         ended = (
-            f"\n[workspaces] ssh ended at once with an error, though the connection to {self.address} is open.\n"
+            f"\n[contexts] ssh ended at once with an error, though the connection to {self.address} is open.\n"
             "If it said why, that is above. "
             "Enter tries again. ctrl+c closes this window. "
         )
@@ -802,7 +836,7 @@ class Ssh:
 
 # ---- the remote hosts the user has added ----------------------------------------------------------
 
-HOSTS_FILE = "hosts.json"  # in this machine's store directory; not matched by the ws-*.json scan
+HOSTS_FILE = "hosts.json"  # in this machine's store directory; not matched by the ctx-*.json scan
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}")
 
 

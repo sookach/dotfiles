@@ -1,4 +1,4 @@
-"""Data model for kitty workspaces. See DESIGN.md. No kitty imports."""
+"""Data model for kitty contexts. See DESIGN.md. No kitty imports."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ class Tab:
 
 
 @dataclass
-class Workspace:
+class Context:
     id: str
     label: str
     tabs: list[Tab] = field(default_factory=list)

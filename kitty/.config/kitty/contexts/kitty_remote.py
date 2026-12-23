@@ -1,11 +1,11 @@
 """Side-effecting kitty operations: everything here runs kitty remote-control commands. See DESIGN.md.
 
 Pure argv builders and state readers live in kitty_cmd.py. The functions here combine
-them with kitty commands and with the store to open, reattach, and place workspaces.
+them with kitty commands and with the store to open, reattach, and place contexts.
 
 Every command goes through _run(), which has two transports (DESIGN.md, "Control path"):
 - a `kitten @` subprocess, for code running in a kitty window (the picker, startup restore,
-  the self-test) or as a background process of kitty (workspace_action.py). kitty must have
+  the self-test) or as a background process of kitty (context_action.py). kitty must have
   started it with `--allow-remote-control`.
 - kitty's own process, inside an inside_kitty() block, for the key-bound kittens.
 """
@@ -22,7 +22,7 @@ from typing import Any, Iterator
 from . import kitty_cmd as kc
 from . import ops, storage
 from .hosts import LOCAL, Host
-from .models import STATE_DETACHED, STATE_OPEN, Window, Workspace
+from .models import STATE_DETACHED, STATE_OPEN, Window, Context
 from .ops import set_state
 
 
@@ -108,22 +108,22 @@ def launch_picker_os_window() -> int:
     The picker drives kitty with `kitten @` from that window, so the window is granted
     remote control. Nothing else is: allow_remote_control is off in kitty.conf.
     """
-    picker = os.path.join(config_dir(), "workspace_picker.py")
+    picker = os.path.join(config_dir(), "context_picker.py")
     run_picker = [kc.kitty_bin(), "+launch", picker, "--command", "select"]  # as in kitty.conf
     argv = ["launch", "--type=os-window", "--allow-remote-control", *run_picker]
     return int(_run(argv).strip())
 
 
 def run_in_background(title: str, action: str, *args: object, control: bool = True) -> None:
-    """Have kitty start workspace_action.py as a background process to run one action. Does not wait.
+    """Have kitty start context_action.py as a background process to run one action. Does not wait.
 
-    For an action on a workspace of another machine, started from inside kitty: kitty must
+    For an action on a context of another machine, started from inside kitty: kitty must
     not wait for that machine. `title` heads the error window if the action fails. With
     control=False the process can neither drive kitty nor show an error; recording that a
     window closed needs neither.
     """
     grant = ["--allow-remote-control"] if control else []
-    program = [kc.kitty_bin(), "+launch", os.path.join(config_dir(), "workspace_action.py")]
+    program = [kc.kitty_bin(), "+launch", os.path.join(config_dir(), "context_action.py")]
     _run(["launch", "--type=background", *grant, *program, json.dumps([title, action, *args])])
 
 
@@ -166,19 +166,19 @@ def run_set_tab_title(kitty_win_id: int, title: str) -> None:
     _run(args)
 
 
-def run_focus_workspace(ws_id: str, host_address: str | None = None) -> None:
-    _run(kc.focus_argv(ws_id, host_address))
+def run_focus_context(ctx_id: str, host_address: str | None = None) -> None:
+    _run(kc.focus_argv(ctx_id, host_address))
 
 
 def run_focus_window(kitty_win_id: int) -> None:
     _run(kc.focus_window_argv(kitty_win_id))
 
 
-# ---- opening workspaces -------------------------------------------------------
+# ---- opening contexts -------------------------------------------------------
 
 
 def _launch_win(
-    ws: Workspace,
+    ctx: Context,
     tab_label: str,
     win: Window,
     kind: str,
@@ -196,90 +196,90 @@ def _launch_win(
         location=location,
         cwd=cwd,
         tab_title=title,
-        user_vars=kc.workspace_vars(ws.id, win.id, host.address),
+        user_vars=kc.context_vars(ctx.id, win.id, host.address),
     )
-    set_state(ws, win.id, STATE_OPEN)
+    set_state(ctx, win.id, STATE_OPEN)
     return kid
 
 
-def _mark_detached(ws_id: str, win_id: str, host: Host) -> None:
+def _mark_detached(ctx_id: str, win_id: str, host: Host) -> None:
     """Undo the mark of a window that was recorded as open and then did not open."""
     with host.exclusive():
-        ws = storage.load(ws_id, host)
-        if ws is not None and set_state(ws, win_id, STATE_DETACHED):
-            storage.save(ws, host)
+        ctx = storage.load(ctx_id, host)
+        if ctx is not None and set_state(ctx, win_id, STATE_DETACHED):
+            storage.save(ctx, host)
 
 
-def reattach_window(ws_id: str, win_id: str, host: Host = LOCAL) -> str:
-    """Put one detached window back in its workspace's open OS window. The workspace is stored on `host`.
+def reattach_window(ctx_id: str, win_id: str, host: Host = LOCAL) -> str:
+    """Put one detached window back in its context's open OS window. The context is stored on `host`.
 
     It goes beside a window of its own tab if one is open, otherwise as a new tab.
-    Only works for a workspace that is open somewhere (the workspace list, or Remote hosts, opens a closed one).
-    A workspace on another machine: the caller has connected to `host` and checked its zmx.
+    Only works for a context that is open somewhere (the context list, or Remote hosts, opens a closed one).
+    A context on another machine: the caller has connected to `host` and checked its zmx.
     """
     state = ls()
-    open_map = kc.open_window_map(state, ws_id, host.address)
+    open_map = kc.open_window_map(state, ctx_id, host.address)
     if not open_map:
-        raise RuntimeError("the workspace isn't open; open it first")
+        raise RuntimeError("the context isn't open; open it first")
     if win_id in open_map:
         raise RuntimeError("that window is already open")
     with host.exclusive():
-        ws = storage.load(ws_id, host)
-        if ws is None:
-            raise KeyError(ws_id)
-        found = ops.find_window(ws, win_id)
+        ctx = storage.load(ctx_id, host)
+        if ctx is None:
+            raise KeyError(ctx_id)
+        found = ops.find_window(ctx, win_id)
         if found is None:
             raise KeyError(win_id)
         tab, win = found
-        set_state(ws, win_id, STATE_OPEN)
-        storage.save(ws, host)
+        set_state(ctx, win_id, STATE_OPEN)
+        storage.save(ctx, host)
     # kitty is called only now, without the lock (Host.exclusive).
     beside = [open_map[w.id] for w in tab.windows if w.id in open_map]
     try:
         if beside:
-            _launch_win(ws, tab.label, win, "window", kc.tab_match(beside[0]), location=win.placement or "vsplit", host=host)
+            _launch_win(ctx, tab.label, win, "window", kc.tab_match(beside[0]), location=win.placement or "vsplit", host=host)
         else:
-            _launch_win(ws, tab.label, win, "tab", kc.tab_match(next(iter(open_map.values()))), host=host)
+            _launch_win(ctx, tab.label, win, "tab", kc.tab_match(next(iter(open_map.values()))), host=host)
     except Exception:
         with contextlib.suppress(Exception):  # the launch's own error is the one to report
-            _mark_detached(ws_id, win_id, host)
+            _mark_detached(ctx_id, win_id, host)
         raise
     return "reattached"
 
 
-def open_workspace(
-    ws: Workspace,
+def open_context(
+    ctx: Context,
     anchor: int | None,
     close_anchor: bool = False,
     new_os_window: bool = False,
     close_window: int | None = None,
     host: Host = LOCAL,
 ) -> str:
-    """Open `ws`, which is stored on `host`. Returns 'opened' or 'focused'.
+    """Open `ctx`, which is stored on `host`. Returns 'opened' or 'focused'.
 
     - Already open somewhere: focus it. Its detached windows are not restored here;
       use reattach_window to bring one back.
     - Otherwise open its tabs in the anchor's OS window (or a new OS window when
       new_os_window is set, used by startup restore). If the anchor belonged to
-      another workspace, that workspace is switched out: its windows are marked
+      another context, that context is switched out: its windows are marked
       detached and closed (zmx sessions keep running). The anchor is closed last,
       because the picker overlay runs over it.
     - close_anchor: the anchor is the picker's own window (cmd+n), an empty placeholder;
       it is closed once something has opened in its place.
-    - A workspace on another machine: the caller has connected to `host` and checked its zmx.
+    - A context on another machine: the caller has connected to `host` and checked its zmx.
     """
     state = ls()
-    if not any(tab.windows for tab in ws.tabs):
-        ops.add_window(ws, label="shell", cwd=None)  # emptied workspace: give it a shell
+    if not any(tab.windows for tab in ctx.tabs):
+        ops.add_window(ctx, label="shell", cwd=None)  # emptied context: give it a shell
 
-    existing = kc.windows_of_workspace(state, ws.id, host.address)
+    existing = kc.windows_of_context(state, ctx.id, host.address)
     if existing:
         if host.address is None and not any(
-            (w.get("user_vars") or {}).get(kc.VAR_WORKSPACE) == ws.id
+            (w.get("user_vars") or {}).get(kc.VAR_CONTEXT) == ctx.id
             and (w.get("user_vars") or {}).get(kc.VAR_HOST)
             for w in kc.windows(state)
         ):
-            run_focus_workspace(ws.id)
+            run_focus_context(ctx.id)
         else:
             run_focus_window(existing[0]["id"])
         if close_anchor and anchor is not None:
@@ -289,56 +289,56 @@ def open_workspace(
         return "focused"
 
     if anchor is None and not new_os_window:
-        raise RuntimeError("no window to open the workspace into")
+        raise RuntimeError("no window to open the context into")
 
-    old_ws_id = kc.current_workspace_id(state, anchor) if anchor is not None else None
+    old_ctx_id = kc.current_context_id(state, anchor) if anchor is not None else None
     old_host = (kc.window_var(state, anchor, kc.VAR_HOST) or None) if anchor is not None else None
     target_host = host.address or None
-    # Only this OS window's windows of the old workspace (on the same host) are switched out.
+    # Only this OS window's windows of the old context (on the same host) are switched out.
     # Its windows in other OS windows, or twins on another host, are left alone.
     old_windows = (
         [
             w
             for w in kc.os_window_windows(state, anchor)
-            if (w.get("user_vars") or {}).get(kc.VAR_WORKSPACE) == old_ws_id
+            if (w.get("user_vars") or {}).get(kc.VAR_CONTEXT) == old_ctx_id
             and ((w.get("user_vars") or {}).get(kc.VAR_HOST) or None) == old_host
         ]
-        if old_ws_id and (old_ws_id != ws.id or old_host != target_host) and anchor is not None
+        if old_ctx_id and (old_ctx_id != ctx.id or old_host != target_host) and anchor is not None
         else []
     )
 
     launched = 0
     os_anchor: int | None = None
-    for tab in ws.tabs:
+    for tab in ctx.tabs:
         tab_anchor: int | None = None
         for win in tab.windows:
             if tab_anchor is None:
                 if new_os_window and os_anchor is None:
-                    kid = _launch_win(ws, tab.label, win, "os-window", None, host=host)
+                    kid = _launch_win(ctx, tab.label, win, "os-window", None, host=host)
                     os_anchor = kid
                 else:
                     target = os_anchor if os_anchor is not None else anchor
-                    kid = _launch_win(ws, tab.label, win, "tab", kc.tab_match(target), host=host)
+                    kid = _launch_win(ctx, tab.label, win, "tab", kc.tab_match(target), host=host)
                 tab_anchor = kid
             else:
                 kid = _launch_win(
-                    ws, tab.label, win, "window", kc.tab_match(tab_anchor), location=win.placement or "vsplit", host=host
+                    ctx, tab.label, win, "window", kc.tab_match(tab_anchor), location=win.placement or "vsplit", host=host
                 )
             launched += 1
-    storage.save(ws, host)
+    storage.save(ctx, host)
     if host.address is None:
-        storage.add_open_id(ws.id)  # for startup restore, which cannot log in to another machine
+        storage.add_open_id(ctx.id)  # for startup restore, which cannot log in to another machine
 
-    if old_ws_id and old_windows:
-        # A workspace of another machine is only closed here. The watcher sees each window
+    if old_ctx_id and old_windows:
+        # A context of another machine is only closed here. The watcher sees each window
         # close and has it marked detached there, in the background.
         on_this_machine = old_host is None
-        old: Workspace | None = None
+        old: Context | None = None
         if on_this_machine:
             try:
-                old = storage.load(old_ws_id)
+                old = storage.load(old_ctx_id)
             except storage.StoreError:
-                # A damaged store file must not block switching away to another workspace;
+                # A damaged store file must not block switching away to another context;
                 # leave the file untouched, remove it from _open.json, and close its windows.
                 old = None
         if old is not None:
@@ -347,8 +347,8 @@ def open_workspace(
                 if win_id:
                     set_state(old, win_id, STATE_DETACHED)
             storage.save(old)
-        if on_this_machine and len(old_windows) == len(kc.windows_of_workspace(state, old_ws_id, None)):
-            storage.remove_open_id(old_ws_id)  # nothing of it is left open anywhere
+        if on_this_machine and len(old_windows) == len(kc.windows_of_context(state, old_ctx_id, None)):
+            storage.remove_open_id(old_ctx_id)  # nothing of it is left open anywhere
         for kw in sorted(old_windows, key=lambda w: w.get("id") == anchor):
             run_close(kw["id"])
     # Only give up the placeholder once something actually opened in its place.

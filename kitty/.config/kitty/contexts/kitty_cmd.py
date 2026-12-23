@@ -2,7 +2,7 @@
 
 Nothing here runs a process except resolving binary paths. That is what makes it
 testable without kitty. The side-effecting code lives in kitty_remote.py. The zmx
-command line is built in hosts.py, because it depends on where the workspace lives.
+command line is built in hosts.py, because it depends on where the context lives.
 """
 
 from __future__ import annotations
@@ -14,9 +14,9 @@ from typing import Any
 
 KITTY_FALLBACK = "/Applications/kitty.app/Contents/MacOS/kitty"
 KITTEN_FALLBACK = "/Applications/kitty.app/Contents/MacOS/kitten"
-VAR_WORKSPACE = "kitty_workspace"
+VAR_CONTEXT = "kitty_context"
 VAR_WINDOW = "kitty_window"
-VAR_HOST = "kitty_host"  # the ssh address of the workspace's machine; not set for this machine
+VAR_HOST = "kitty_host"  # the ssh address of the context's machine; not set for this machine
 PLACEMENTS = ("tab", "vsplit", "hsplit")
 
 
@@ -60,16 +60,16 @@ def launch_argv(
     return argv + cmd
 
 
-def workspace_vars(ws_id: str, win_id: str, host_address: str | None = None) -> dict[str, str]:
+def context_vars(ctx_id: str, win_id: str, host_address: str | None = None) -> dict[str, str]:
     """The user variables that link a kitty window to its stored window (DESIGN.md, Linkage)."""
-    linked = {VAR_WORKSPACE: ws_id, VAR_WINDOW: win_id}
+    linked = {VAR_CONTEXT: ctx_id, VAR_WINDOW: win_id}
     if host_address:
         linked[VAR_HOST] = host_address
     return linked
 
 
-def focus_argv(ws_id: str, host_address: str | None = None) -> list[str]:
-    match = f"var:^{VAR_WORKSPACE}$=^{re.escape(ws_id)}$"
+def focus_argv(ctx_id: str, host_address: str | None = None) -> list[str]:
+    match = f"var:^{VAR_CONTEXT}$=^{re.escape(ctx_id)}$"
     if host_address:
         match = f"{match} and var:^{VAR_HOST}$=^{re.escape(host_address)}$"
     else:
@@ -119,9 +119,9 @@ def window_var(state: list[dict[str, Any]], kitty_win_id: int | None, key: str) 
     return None
 
 
-def current_workspace_id(state: list[dict[str, Any]], kitty_win_id: int | None) -> str | None:
-    """The workspace a kitty window belongs to, or None."""
-    return window_var(state, kitty_win_id, VAR_WORKSPACE)
+def current_context_id(state: list[dict[str, Any]], kitty_win_id: int | None) -> str | None:
+    """The context a kitty window belongs to, or None."""
+    return window_var(state, kitty_win_id, VAR_CONTEXT)
 
 
 def window_cwd(state: list[dict[str, Any]], kitty_win_id: int) -> str | None:
@@ -131,27 +131,27 @@ def window_cwd(state: list[dict[str, Any]], kitty_win_id: int) -> str | None:
     return None
 
 
-def windows_of_workspace(
-    state: list[dict[str, Any]], ws_id: str, host_address: str | None = None
+def windows_of_context(
+    state: list[dict[str, Any]], ctx_id: str, host_address: str | None = None
 ) -> list[dict[str, Any]]:
-    """Kitty windows belonging to `ws_id` on `host_address` (None: this machine)."""
+    """Kitty windows belonging to `ctx_id` on `host_address` (None: this machine)."""
     target_host = host_address or None
     return [
         w
         for w in windows(state)
-        if (w.get("user_vars") or {}).get(VAR_WORKSPACE) == ws_id
+        if (w.get("user_vars") or {}).get(VAR_CONTEXT) == ctx_id
         and ((w.get("user_vars") or {}).get(VAR_HOST) or None) == target_host
     ]
 
 
-def open_window_map(state: list[dict[str, Any]], ws_id: str, host_address: str | None = None) -> dict[str, int]:
-    """stored win_id -> kitty window id, for the windows open in kitty of the workspace `ws_id`
+def open_window_map(state: list[dict[str, Any]], ctx_id: str, host_address: str | None = None) -> dict[str, int]:
+    """stored win_id -> kitty window id, for the windows open in kitty of the context `ctx_id`
     on the machine at `host_address` (None: this machine).
 
-    The machine is part of the question: a workspace on another machine can carry the same id.
+    The machine is part of the question: a context on another machine can carry the same id.
     """
     out: dict[str, int] = {}
-    for w in windows_of_workspace(state, ws_id, host_address):
+    for w in windows_of_context(state, ctx_id, host_address):
         linked = w.get("user_vars") or {}
         win_id = linked.get(VAR_WINDOW)
         if win_id:

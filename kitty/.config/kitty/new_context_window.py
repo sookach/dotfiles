@@ -1,7 +1,7 @@
-"""cmd+n: new OS window running the workspace picker. See DESIGN.md.
+"""cmd+n: new OS window running the context picker. See DESIGN.md.
 
-The picker runs as the new OS window's only window; choosing a workspace (or the
-"new workspace" entry) opens it there, so cmd+n never leaves an empty window behind.
+The picker runs as the new OS window's only window; choosing a context (or the
+"new context" entry) opens it there, so cmd+n never leaves an empty window behind.
 
 Runs inside kitty with no overlay window (DESIGN.md, "Control path").
 """
@@ -18,8 +18,8 @@ if _HERE not in sys.path:  # kittens may not have their own dir on sys.path
 
 from kittens.tui.handler import result_handler  # noqa: E402
 
-from workspaces import kitty_remote  # noqa: E402
-from workspaces.kitten_util import run_in_kitty  # noqa: E402
+from contexts import kitty_remote  # noqa: E402
+from contexts.kitten_util import run_in_kitty  # noqa: E402
 
 
 def main(args: list[str]) -> str:
@@ -30,5 +30,5 @@ def main(args: list[str]) -> str:
 @result_handler(no_ui=True)
 def handle_result(args: list[str], answer: str, target_window_id: int, boss) -> None:
     run_in_kitty(
-        boss, target_window_id, "New workspace", lambda win: kitty_remote.launch_picker_os_window(), needs_window=False
+        boss, target_window_id, "New context", lambda win: kitty_remote.launch_picker_os_window(), needs_window=False
     )

@@ -1,9 +1,9 @@
-"""Live self-test for kitty-workspaces. Start it with ctrl+s, w, t.
+"""Live self-test for kitty-contexts. Start it with ctrl+s, w, t.
 
 That mapping launches it in a tab that is allowed to control kitty (--allow-remote-control).
 Run from an ordinary window it stops at the first check, because allow_remote_control is off.
 
-It creates throwaway workspaces in the real store, drives the real flows against this
+It creates throwaway contexts in the real store, drives the real flows against this
 kitty, checks each result, and removes everything it made (even on failure).
 It uses the real store on purpose: the watcher runs inside kitty and writes to the
 real store, so an isolated store would hide the check that matters most.
@@ -11,14 +11,14 @@ Those checks are for this machine. Where the picker asks which machine a command
 (it does once a remote host is saved), the self-test answers "This machine".
 
 Afterwards it offers to test each saved remote host whose connection is open: the same life
-of a workspace, on that host. It asks first, and it never logs in: a login may want a touch
+of a context, on that host. It asks first, and it never logs in: a login may want a touch
 of the security key. A host that is not connected is named as not tested.
 
 Two kinds of step (DESIGN.md, "Control path"):
-- most steps call the workspaces package from this window, as the picker does;
+- most steps call the contexts package from this window, as the picker does;
 - the "kittens" and "picker" steps have kitty run the real kitten files, as a key press does.
 
-Needs the watcher loaded (kitty.conf `watcher workspace_watcher.py`) for the detach step.
+Needs the watcher loaded (kitty.conf `watcher context_watcher.py`) for the detach step.
 """
 
 from __future__ import annotations
@@ -34,10 +34,10 @@ _HERE = os.environ.get("KITTY_CONFIG_DIRECTORY") or os.path.expanduser("~/.confi
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from workspaces import actions, hosts, kitty_cmd as kc, kitty_remote as kr, ops, storage  # noqa: E402
-from workspaces.hosts import LOCAL  # noqa: E402
-from workspaces.kitten_util import quiet  # noqa: E402
-from workspaces.models import STATE_DETACHED, STATE_OPEN  # noqa: E402
+from contexts import actions, hosts, kitty_cmd as kc, kitty_remote as kr, ops, storage  # noqa: E402
+from contexts.hosts import LOCAL  # noqa: E402
+from contexts.kitten_util import quiet  # noqa: E402
+from contexts.models import STATE_DETACHED, STATE_OPEN  # noqa: E402
 
 RESULTS: list[tuple[str, bool]] = []
 
@@ -57,8 +57,8 @@ def wait_for(pred, timeout: float = 8.0) -> bool:
     return bool(pred())
 
 
-def ws_windows(ws_id: str) -> list[dict]:
-    return kc.windows_of_workspace(kr.ls(), ws_id)
+def ctx_windows(ctx_id: str) -> list[dict]:
+    return kc.windows_of_context(kr.ls(), ctx_id)
 
 
 def local_sessions() -> set[str]:
@@ -78,9 +78,9 @@ def zmx_alive(win_id: str) -> bool:
     return win_id in local_sessions()
 
 
-def store_states(ws_id: str) -> list[str]:
-    ws = storage.load(ws_id)
-    return [w.state for t in ws.tabs for w in t.windows] if ws else []
+def store_states(ctx_id: str) -> list[str]:
+    ctx = storage.load(ctx_id)
+    return [w.state for t in ctx.tabs for w in t.windows] if ctx else []
 
 
 TAB_MOVE_LIMIT = 100  # most times the tab-targeting step will move its filler window to line the ids up
@@ -95,11 +95,11 @@ def where(kitty_win_id: int | None) -> tuple[int, int, str]:
     return 0, 0, ""
 
 
-def new_workspace_window(ws_id: str, source: int, placement: str) -> int | None:
+def new_context_window(ctx_id: str, source: int, placement: str) -> int | None:
     """Run new_window from `source`; the kitty id of the window it added, or None."""
-    before = {w["id"] for w in ws_windows(ws_id)}
+    before = {w["id"] for w in ctx_windows(ctx_id)}
     actions.new_window(source, where=placement)
-    added = [w["id"] for w in ws_windows(ws_id) if w["id"] not in before]
+    added = [w["id"] for w in ctx_windows(ctx_id) if w["id"] not in before]
     return added[0] if added else None
 
 
@@ -134,18 +134,18 @@ def tab_with_id(wanted: int, me: int, fillers: list[int]) -> str:
     return "" if tab_id == wanted else f"wanted tab id {wanted}, got {tab_id}"
 
 
-def check_tab_targeting(ws_id: str, first: int, me: int | None) -> None:
+def check_tab_targeting(ctx_id: str, first: int, me: int | None) -> None:
     """A split, a tab rename and a new tab must act on the tab holding the window they start from.
 
     kitty reads `--match id:N` on `launch` and `set-tab-title` as tab N before window N, so
     these checks only mean something while another tab's id equals the source window's id.
     This step makes such a tab in the self-test's own OS window, and skips if it cannot.
-    Everything it opens is removed again, so the workspace is back to its first window.
+    Everything it opens is removed again, so the context is back to its first window.
     """
-    made: list[int] = []  # workspace windows added here
+    made: list[int] = []  # context windows added here
     fillers: list[int] = []  # plain windows added here
     try:
-        source = new_workspace_window(ws_id, first, "vsplit")
+        source = new_context_window(ctx_id, first, "vsplit")
         if source is None:
             check("tab targeting: source split appears", False)
             return
@@ -160,7 +160,7 @@ def check_tab_targeting(ws_id: str, first: int, me: int | None) -> None:
         clash = fillers[-1]  # the window in the tab whose id equals `source`
         home_os_window, home_tab, _ = where(source)
 
-        split = new_workspace_window(ws_id, source, "vsplit")
+        split = new_context_window(ctx_id, source, "vsplit")
         if split is not None:
             made.append(split)
         check("tab targeting: a split opens in its source window's tab", where(split)[1] == home_tab,
@@ -171,7 +171,7 @@ def check_tab_targeting(ws_id: str, first: int, me: int | None) -> None:
               where(source)[2] == "selftest-tab" and where(clash)[2] != "selftest-tab",
               f"source tab title {where(source)[2]!r}, tab {source} title {where(clash)[2]!r}")
 
-        tab = new_workspace_window(ws_id, source, "tab")
+        tab = new_context_window(ctx_id, source, "tab")
         if tab is not None:
             made.append(tab)
         check("tab targeting: a new tab opens in its source window's OS window", where(tab)[0] == home_os_window,
@@ -187,8 +187,8 @@ def check_tab_targeting(ws_id: str, first: int, me: int | None) -> None:
                 kr.run_close(kid)
             except Exception as e:
                 print(f"tab targeting: could not close window {kid}: {e}")
-        check("tab targeting: cleanup leaves the workspace's first window", wait_for(lambda: len(ws_windows(ws_id)) == 1),
-              f"have {len(ws_windows(ws_id))}")
+        check("tab targeting: cleanup leaves the context's first window", wait_for(lambda: len(ctx_windows(ctx_id)) == 1),
+              f"have {len(ctx_windows(ctx_id))}")
 
 
 def all_window_ids() -> set[int]:
@@ -233,7 +233,7 @@ def type_into(kitty_win_id: int, text: str) -> None:
 def pick_entry(picker: int, text: str) -> bool:
     """Choose the list entry that starts with `text` in a picker window. False if it cannot be singled out.
 
-    Never by position: the list also holds the user's real workspaces, in an order this test
+    Never by position: the list also holds the user's real contexts, in an order this test
     does not control. With fzf, `text` is typed as the search and Enter is pressed only once
     fzf's counter shows exactly one entry left. With the numbered prompt, the number printed
     beside the entry is typed.
@@ -274,52 +274,52 @@ def close_new_windows(before: set[int]) -> None:
             print(f"could not close window {kid}: {e}")
 
 
-def stored(ws_id: str):
-    ws = storage.load(ws_id)
-    if ws is None:
-        raise RuntimeError(f"workspace {ws_id} is gone from the store")
-    return ws
+def stored(ctx_id: str):
+    ctx = storage.load(ctx_id)
+    if ctx is None:
+        raise RuntimeError(f"context {ctx_id} is gone from the store")
+    return ctx
 
 
 def check_kittens() -> None:
-    """Every key-bound kitten, run by kitty on a workspace of its own.
+    """Every key-bound kitten, run by kitty on a context of its own.
 
     The no_ui kittens run inside kitty. The two rename kittens ask in an overlay window,
-    which this step answers by typing into it. The workspace is killed at the end.
+    which this step answers by typing into it. The context is killed at the end.
     """
-    ws = actions.create_workspace(f"selftest-kittens-{os.getpid()}")
+    ctx = actions.create_context(f"selftest-kittens-{os.getpid()}")
     try:
-        kr.open_workspace(ws, anchor=None, new_os_window=True)
-        if not wait_for(lambda: len(ws_windows(ws.id)) == 1):
-            check("kittens: workspace opens", False, f"have {len(ws_windows(ws.id))} windows")
+        kr.open_context(ctx, anchor=None, new_os_window=True)
+        if not wait_for(lambda: len(ctx_windows(ctx.id)) == 1):
+            check("kittens: context opens", False, f"have {len(ctx_windows(ctx.id))} windows")
             return
-        first = ws_windows(ws.id)[0]["id"]
+        first = ctx_windows(ctx.id)[0]["id"]
         home_os_window, home_tab, _ = where(first)
 
         run_kitten("new_window.py", "vsplit", on=first)
-        check("kittens: new_window.py vsplit adds a window", wait_for(lambda: len(ws_windows(ws.id)) == 2),
-              f"have {len(ws_windows(ws.id))}")
-        split = next((w["id"] for w in ws_windows(ws.id) if w["id"] != first), None)
+        check("kittens: new_window.py vsplit adds a window", wait_for(lambda: len(ctx_windows(ctx.id)) == 2),
+              f"have {len(ctx_windows(ctx.id))}")
+        split = next((w["id"] for w in ctx_windows(ctx.id) if w["id"] != first), None)
         check("kittens: the split is in the same tab and saved there",
-              where(split)[1] == home_tab and [len(t.windows) for t in stored(ws.id).tabs] == [2],
-              f"tab {where(split)[1]} vs {home_tab}; stored tabs {[len(t.windows) for t in stored(ws.id).tabs]}")
+              where(split)[1] == home_tab and [len(t.windows) for t in stored(ctx.id).tabs] == [2],
+              f"tab {where(split)[1]} vs {home_tab}; stored tabs {[len(t.windows) for t in stored(ctx.id).tabs]}")
         if split is None:
             return  # already failed above; the remaining steps need the split
 
         run_kitten("new_window.py", on=first)
-        check("kittens: new_window.py adds a tab", wait_for(lambda: len(ws_windows(ws.id)) == 3),
-              f"have {len(ws_windows(ws.id))}")
-        tab = next((w["id"] for w in ws_windows(ws.id) if w["id"] not in (first, split)), None)
+        check("kittens: new_window.py adds a tab", wait_for(lambda: len(ctx_windows(ctx.id)) == 3),
+              f"have {len(ctx_windows(ctx.id))}")
+        tab = next((w["id"] for w in ctx_windows(ctx.id) if w["id"] not in (first, split)), None)
         check("kittens: the tab is in the same OS window and saved as a second tab",
               where(tab)[0] == home_os_window and where(tab)[1] != home_tab
-              and [len(t.windows) for t in stored(ws.id).tabs] == [2, 1],
-              f"OS window {where(tab)[0]} vs {home_os_window}; stored tabs {[len(t.windows) for t in stored(ws.id).tabs]}")
+              and [len(t.windows) for t in stored(ctx.id).tabs] == [2, 1],
+              f"OS window {where(tab)[0]} vs {home_os_window}; stored tabs {[len(t.windows) for t in stored(ctx.id).tabs]}")
 
         for kitten, prompt, name, done in (
-            ("workspace_tab_rename.py", "Tab name:", "selftest-tab-name",
-             lambda: where(first)[2] == "selftest-tab-name" and stored(ws.id).tabs[0].label == "selftest-tab-name"),
-            ("workspace_rename.py", "New workspace name:", f"selftest-renamed-{os.getpid()}",
-             lambda: stored(ws.id).label == f"selftest-renamed-{os.getpid()}"),
+            ("context_tab_rename.py", "Tab name:", "selftest-tab-name",
+             lambda: where(first)[2] == "selftest-tab-name" and stored(ctx.id).tabs[0].label == "selftest-tab-name"),
+            ("context_rename.py", "New context name:", f"selftest-renamed-{os.getpid()}",
+             lambda: stored(ctx.id).label == f"selftest-renamed-{os.getpid()}"),
         ):
             before = all_window_ids()
             run_kitten(kitten, on=first)
@@ -330,36 +330,36 @@ def check_kittens() -> None:
                   "no prompt appeared" if asking is None else "the name was not applied")
             close_new_windows(before)
 
-        split_session = (ws_window_vars(split) or {}).get(kc.VAR_WINDOW, "")
+        split_session = (ctx_window_vars(split) or {}).get(kc.VAR_WINDOW, "")
         run_kitten("window_kill.py", on=split)
         check("kittens: window_kill.py closes the window and removes it from the store",
-              wait_for(lambda: len(ws_windows(ws.id)) == 2 and [len(t.windows) for t in stored(ws.id).tabs] == [1, 1]),
-              f"have {len(ws_windows(ws.id))} windows; stored tabs {[len(t.windows) for t in stored(ws.id).tabs]}")
+              wait_for(lambda: len(ctx_windows(ctx.id)) == 2 and [len(t.windows) for t in stored(ctx.id).tabs] == [1, 1]),
+              f"have {len(ctx_windows(ctx.id))} windows; stored tabs {[len(t.windows) for t in stored(ctx.id).tabs]}")
         check("kittens: window_kill.py ends the zmx session", bool(split_session) and wait_for(lambda: not zmx_alive(split_session)),
               f"session {split_session!r}")
 
-        before = {w["id"] for w in ws_windows(ws.id)}
+        before = {w["id"] for w in ctx_windows(ctx.id)}
         run_kitten("new_window.py", "vsplit", on=first)
-        wait_for(lambda: len(ws_windows(ws.id)) == 3)
-        left = next((w["id"] for w in ws_windows(ws.id) if w["id"] not in before), None)
+        wait_for(lambda: len(ctx_windows(ctx.id)) == 3)
+        left = next((w["id"] for w in ctx_windows(ctx.id) if w["id"] not in before), None)
         time.sleep(hosts.SHELL_LEFT_SECONDS + 1)  # a shell that ends sooner counts as one that could not start
         if left is not None:
             type_into(left, "exit")
         check("a window whose shell was left with `exit` is removed from the store",
-              left is not None and wait_for(lambda: len(ws_windows(ws.id)) == 2 and [len(t.windows) for t in stored(ws.id).tabs] == [1, 1]),
-              f"have {len(ws_windows(ws.id))} windows; stored tabs {[len(t.windows) for t in stored(ws.id).tabs]}")
+              left is not None and wait_for(lambda: len(ctx_windows(ctx.id)) == 2 and [len(t.windows) for t in stored(ctx.id).tabs] == [1, 1]),
+              f"have {len(ctx_windows(ctx.id))} windows; stored tabs {[len(t.windows) for t in stored(ctx.id).tabs]}")
 
-        run_kitten("close_workspace_window.py", on=first)
-        check("kittens: close_workspace_window.py closes the workspace's windows",
-              wait_for(lambda: not ws_windows(ws.id)), f"have {len(ws_windows(ws.id))}")
-        check("kittens: close_workspace_window.py leaves them detached in the store",
-              wait_for(lambda: store_states(ws.id) == [STATE_DETACHED, STATE_DETACHED]), str(store_states(ws.id)))
+        run_kitten("close_context_window.py", on=first)
+        check("kittens: close_context_window.py closes the context's windows",
+              wait_for(lambda: not ctx_windows(ctx.id)), f"have {len(ctx_windows(ctx.id))}")
+        check("kittens: close_context_window.py leaves them detached in the store",
+              wait_for(lambda: store_states(ctx.id) == [STATE_DETACHED, STATE_DETACHED]), str(store_states(ctx.id)))
     finally:
-        if storage.load(ws.id) is not None:
-            actions.kill_workspace(ws.id, anchor=None)
+        if storage.load(ctx.id) is not None:
+            actions.kill_context(ctx.id, anchor=None)
 
 
-def ws_window_vars(kitty_win_id: int | None) -> dict | None:
+def ctx_window_vars(kitty_win_id: int | None) -> dict | None:
     for w in kc.windows(kr.ls()):
         if w.get("id") == kitty_win_id:
             return w.get("user_vars") or {}
@@ -367,7 +367,7 @@ def ws_window_vars(kitty_win_id: int | None) -> dict | None:
 
 
 def check_picker(me: int) -> None:
-    """cmd+n: new_workspace_window.py opens the picker in its own OS window; make a workspace with it.
+    """cmd+n: new_context_window.py opens the picker in its own OS window; make a context with it.
 
     This is the check that the picker's window may control kitty while ordinary windows may not.
     """
@@ -375,40 +375,40 @@ def check_picker(me: int) -> None:
     before = all_window_ids()
     made = None
     try:
-        run_kitten("new_workspace_window.py", on=me)
-        # fzf shows the prompt "workspace> "; the numbered fallback asks for a number.
-        picker = new_window_showing(before, "workspace>")
+        run_kitten("new_context_window.py", on=me)
+        # fzf shows the prompt "context> "; the numbered fallback asks for a number.
+        picker = new_window_showing(before, "context>")
         check("picker: cmd+n opens the picker in a new OS window", picker is not None and where(picker)[0] != where(me)[0],
               "no picker appeared" if picker is None else "it opened in the self-test's OS window")
         if picker is None:
             return
-        asked = pick_entry(picker, "New workspace") and on_this_machine(picker, "Workspace name")
+        asked = pick_entry(picker, "New context") and on_this_machine(picker, "Context name")
         if asked:
             type_into(picker, label)
 
         def opened() -> bool:
             nonlocal made
             made = next((w for w in storage.list_all() if w.label == label), None)
-            return made is not None and len(ws_windows(made.id)) == 1 and picker not in all_window_ids()
+            return made is not None and len(ctx_windows(made.id)) == 1 and picker not in all_window_ids()
 
-        check("picker: choosing New workspace opens it and the picker closes", asked and wait_for(opened),
-              "the picker never asked for a name" if not asked else f"workspace made: {made is not None}")
+        check("picker: choosing New context opens it and the picker closes", asked and wait_for(opened),
+              "the picker never asked for a name" if not asked else f"context made: {made is not None}")
     finally:
         made = made or next((w for w in storage.list_all() if w.label == label), None)
         if made is not None:
-            actions.kill_workspace(made.id, anchor=None)
+            actions.kill_context(made.id, anchor=None)
         close_new_windows(before)
 
 
 def check_error_message(me: int) -> None:
     """A key-bound kitten that cannot do its job says why in kitty's error window, in plain words.
 
-    The self-test's own window is not in a workspace, so close_workspace_window.py must refuse it.
+    The self-test's own window is not in a context, so close_context_window.py must refuse it.
     """
-    message = "This window is not in a workspace."
+    message = "This window is not in a context."
     before = all_window_ids()
     try:
-        run_kitten("close_workspace_window.py", on=me)
+        run_kitten("close_context_window.py", on=me)
         shown = new_window_showing(before, message)
         text = kr._run(["get-text", "--match", f"id:{shown}"]) if shown is not None else ""
         # kitty adds "Press e to see detailed traceback" when the message was raised from inside an except block.
@@ -419,58 +419,58 @@ def check_error_message(me: int) -> None:
 
 
 def check_picker_commands() -> None:
-    """All four `ws_*` aliases that kitty.conf maps to keys, run by kitty the way the key runs them.
+    """All four `ctx_*` aliases that kitty.conf maps to keys, run by kitty the way the key runs them.
 
-    ctrl+s, w, k (ws_kill_workspace): kills a throwaway workspace through the picker.
-    cmd+k (ws_menu): the command menu opens.
-    ctrl+s, w, m (ws_open_workspace): the workspace list opens.
-    ctrl+s, w, h (ws_hosts): the list of remote hosts opens. Nothing is picked, so no host is contacted.
+    ctrl+s, w, k (ctx_kill_context): kills a throwaway context through the picker.
+    cmd+k (ctx_menu): the command menu opens.
+    ctrl+s, w, m (ctx_open_context): the context list opens.
+    ctrl+s, w, h (ctx_hosts): the list of remote hosts opens. Nothing is picked, so no host is contacted.
 
-    The kill list holds every real workspace too. The throwaway is chosen by its label, never
+    The kill list holds every real context too. The throwaway is chosen by its label, never
     by its position (pick_entry), and "y" is typed only when the question names that label.
     """
     label = f"selftest-kill-{os.getpid()}"
     question = f"Kill '{label}'"
-    ws = actions.create_workspace(label)
-    session = ws.tabs[0].windows[0].id
+    ctx = actions.create_context(label)
+    session = ctx.tabs[0].windows[0].id
     before = all_window_ids()
     try:
-        kr.open_workspace(ws, anchor=None, new_os_window=True)
-        if not wait_for(lambda: len(ws_windows(ws.id)) == 1):
-            check("picker commands: the throwaway workspace opens", False, f"have {len(ws_windows(ws.id))} windows")
+        kr.open_context(ctx, anchor=None, new_os_window=True)
+        if not wait_for(lambda: len(ctx_windows(ctx.id)) == 1):
+            check("picker commands: the throwaway context opens", False, f"have {len(ctx_windows(ctx.id))} windows")
             return
         opened = all_window_ids()
-        kr._run(["action", "ws_kill_workspace"])
+        kr._run(["action", "ctx_kill_context"])
         picker = new_window_showing(opened, "kill>", "where>")
         listed = picker is not None and on_this_machine(picker, "kill>")
-        check("picker commands: ws_kill_workspace opens the kill list", listed, "no kill list appeared")
+        check("picker commands: ctx_kill_context opens the kill list", listed, "no kill list appeared")
         if not listed:
             return
         asked = pick_entry(picker, label) and wait_for(lambda: question in window_text(picker))
         if asked:
             type_into(picker, "y")
-        killed = asked and wait_for(lambda: storage.load(ws.id) is None and not ws_windows(ws.id) and not zmx_alive(session))
-        check("picker commands: killing a workspace ends its session, closes its window and deletes it", killed,
-              "could not single out the throwaway workspace in the kill list, so nothing was confirmed" if not asked
-              else f"stored: {storage.load(ws.id) is not None}, windows: {len(ws_windows(ws.id))}, session alive: {zmx_alive(session)}")
+        killed = asked and wait_for(lambda: storage.load(ctx.id) is None and not ctx_windows(ctx.id) and not zmx_alive(session))
+        check("picker commands: killing a context ends its session, closes its window and deletes it", killed,
+              "could not single out the throwaway context in the kill list, so nothing was confirmed" if not asked
+              else f"stored: {storage.load(ctx.id) is not None}, windows: {len(ctx_windows(ctx.id))}, session alive: {zmx_alive(session)}")
 
         close_new_windows(before)
-        kr._run(["action", "ws_menu"])
+        kr._run(["action", "ctx_menu"])
         menu = new_window_showing(before, "command>")
-        check("picker commands: ws_menu opens the command menu", menu is not None, "no menu appeared")
+        check("picker commands: ctx_menu opens the command menu", menu is not None, "no menu appeared")
 
         close_new_windows(before)
-        kr._run(["action", "ws_open_workspace"])
-        ws_list = new_window_showing(before, "workspace>")
-        check("picker commands: ws_open_workspace opens the workspace list", ws_list is not None, "no workspace list appeared")
+        kr._run(["action", "ctx_open_context"])
+        ctx_list = new_window_showing(before, "context>")
+        check("picker commands: ctx_open_context opens the context list", ctx_list is not None, "no context list appeared")
 
         close_new_windows(before)
-        kr._run(["action", "ws_hosts"])
+        kr._run(["action", "ctx_hosts"])
         host_list = new_window_showing(before, "host>")
-        check("picker commands: ws_hosts opens the list of remote hosts", host_list is not None, "no host list appeared")
+        check("picker commands: ctx_hosts opens the list of remote hosts", host_list is not None, "no host list appeared")
     finally:
-        if storage.load(ws.id) is not None:
-            actions.kill_workspace(ws.id, anchor=None)
+        if storage.load(ctx.id) is not None:
+            actions.kill_context(ctx.id, anchor=None)
         close_new_windows(before)
 
 
@@ -497,7 +497,7 @@ def run() -> int | None:
     try:
         LOCAL.zmx_argv()
         no_zmx = ""
-    except OSError as e:  # not on PATH, or workspaces/config.json is wrong
+    except OSError as e:  # not on PATH, or contexts/config.json is wrong
         no_zmx = str(e)
     check("zmx can be found", not no_zmx, no_zmx)
     if no_zmx:
@@ -508,84 +508,84 @@ def run() -> int | None:
     check_picker(me)
     check_picker_commands()
 
-    ws = actions.create_workspace()
-    ops.rename(ws, f"selftest-{os.getpid()}")
-    storage.save(ws)
+    ctx = actions.create_context()
+    ops.rename(ctx, f"selftest-{os.getpid()}")
+    storage.save(ctx)
     try:
         # 1. open: tabs appear in this OS window, tagged with user variables
-        result = kr.open_workspace(ws, anchor=None, new_os_window=True)
+        result = kr.open_context(ctx, anchor=None, new_os_window=True)
         check("open: returns 'opened'", result == "opened", result)
-        opened = wait_for(lambda: len(ws_windows(ws.id)) >= 1)
-        check("open: windows appear with kitty_workspace user var", opened)
-        open_windows = ws_windows(ws.id) if opened else []
+        opened = wait_for(lambda: len(ctx_windows(ctx.id)) >= 1)
+        check("open: windows appear with kitty_context user var", opened)
+        open_windows = ctx_windows(ctx.id) if opened else []
         if not open_windows:
             return me
         first = open_windows[0]["id"]
-        check("open: store marks the window open", store_states(ws.id) == [STATE_OPEN], str(store_states(ws.id)))
+        check("open: store marks the window open", store_states(ctx.id) == [STATE_OPEN], str(store_states(ctx.id)))
 
         # 1b. tab targeting: actions land in the source window's tab even when another tab shares its id
-        check_tab_targeting(ws.id, first, me)
+        check_tab_targeting(ctx.id, first, me)
 
         # 2. split and tab from the open window (ctrl+s v, cmd+t)
         actions.new_window(first, where="vsplit")
         actions.new_window(first, where="tab")
-        check("split+tab: three windows in the workspace", wait_for(lambda: len(ws_windows(ws.id)) == 3),
-              f"have {len(ws_windows(ws.id))}")
+        check("split+tab: three windows in the context", wait_for(lambda: len(ctx_windows(ctx.id)) == 3),
+              f"have {len(ctx_windows(ctx.id))}")
 
         # 3. detach: closing a window (cmd+w) must mark it detached via the watcher
-        open_windows = ws_windows(ws.id)
+        open_windows = ctx_windows(ctx.id)
         if not open_windows:
             return me
         target = open_windows[-1]
         target_win = target["user_vars"]["kitty_window"]
         kr.run_close(target["id"])
         check("detach: watcher marks the closed window detached",
-              wait_for(lambda: STATE_DETACHED in store_states(ws.id)),
-              f"states={store_states(ws.id)}")
+              wait_for(lambda: STATE_DETACHED in store_states(ctx.id)),
+              f"states={store_states(ctx.id)}")
         check("detach: zmx session survives the window closing", zmx_alive(target_win))
 
-        # 4. opening a workspace that is open only focuses it; reattaching brings the detached window back
-        result = kr.open_workspace(storage.load(ws.id), anchor=None, new_os_window=True)
-        check("open of an open workspace: returns 'focused'", result == "focused", result)
-        check("open of an open workspace: restores nothing", len(ws_windows(ws.id)) == 2,
-              f"have {len(ws_windows(ws.id))}")
-        result = kr.reattach_window(ws.id, target_win)
+        # 4. opening a context that is open only focuses it; reattaching brings the detached window back
+        result = kr.open_context(storage.load(ctx.id), anchor=None, new_os_window=True)
+        check("open of an open context: returns 'focused'", result == "focused", result)
+        check("open of an open context: restores nothing", len(ctx_windows(ctx.id)) == 2,
+              f"have {len(ctx_windows(ctx.id))}")
+        result = kr.reattach_window(ctx.id, target_win)
         check("reattach: returns 'reattached'", result == "reattached", result)
-        check("reattach: the chosen window is back", wait_for(lambda: len(ws_windows(ws.id)) == 3))
+        check("reattach: the chosen window is back", wait_for(lambda: len(ctx_windows(ctx.id)) == 3))
 
-        # 5. close workspace window (cmd+shift+w): detaches all, leaves the store entry
-        open_windows = ws_windows(ws.id)
+        # 5. close context window (cmd+shift+w): detaches all, leaves the store entry
+        open_windows = ctx_windows(ctx.id)
         if not open_windows:
             return me
         anchor_win = open_windows[0]["id"]
-        closed = actions.close_workspace_window(anchor_win)
-        check("close workspace window: closes the workspace's three windows", closed == 3, f"closed={closed}")
-        check("close workspace window: all detached in store",
-              wait_for(lambda: store_states(ws.id) and all(s == STATE_DETACHED for s in store_states(ws.id))),
-              str(store_states(ws.id)))
-        check("close workspace window: workspace kept in store", storage.load(ws.id) is not None)
+        closed = actions.close_context_window(anchor_win)
+        check("close context window: closes the context's three windows", closed == 3, f"closed={closed}")
+        check("close context window: all detached in store",
+              wait_for(lambda: store_states(ctx.id) and all(s == STATE_DETACHED for s in store_states(ctx.id))),
+              str(store_states(ctx.id)))
+        check("close context window: context kept in store", storage.load(ctx.id) is not None)
 
         # 6. reopen, then kill: zmx sessions end, windows close, store entry deleted
-        before_kill = storage.load(ws.id)
-        kr.open_workspace(before_kill, anchor=None, new_os_window=True)
-        check("reopen after close: three windows", wait_for(lambda: len(ws_windows(ws.id)) == 3))
+        before_kill = storage.load(ctx.id)
+        kr.open_context(before_kill, anchor=None, new_os_window=True)
+        check("reopen after close: three windows", wait_for(lambda: len(ctx_windows(ctx.id)) == 3))
         ids = list(dict.fromkeys([
             *([w.id for t in before_kill.tabs for w in t.windows] if before_kill else []),
-            *(w["user_vars"]["kitty_window"] for w in ws_windows(ws.id)),
+            *(w["user_vars"]["kitty_window"] for w in ctx_windows(ctx.id)),
         ]))
-        n = actions.kill_workspace(ws.id, anchor=me)
+        n = actions.kill_context(ctx.id, anchor=me)
         check("kill: reports three windows", n == 3, f"n={n}")
-        check("kill: kitty windows closed", wait_for(lambda: not ws_windows(ws.id)))
+        check("kill: kitty windows closed", wait_for(lambda: not ctx_windows(ctx.id)))
         check("kill: zmx sessions ended", bool(ids) and wait_for(lambda: not any(zmx_alive(i) for i in ids)))
-        check("kill: store entry deleted", storage.load(ws.id) is None)
+        check("kill: store entry deleted", storage.load(ctx.id) is None)
     finally:
         # Cleanup, whatever happened above.
-        if storage.load(ws.id) is not None:
+        if storage.load(ctx.id) is not None:
             try:
-                actions.kill_workspace(ws.id, anchor=me)
-                print("cleanup: killed leftover selftest workspace")
+                actions.kill_context(ctx.id, anchor=me)
+                print("cleanup: killed leftover selftest context")
             except Exception as e:
-                print(f"cleanup failed, remove by hand: {ws.id} ({e})")
+                print(f"cleanup failed, remove by hand: {ctx.id} ({e})")
     return me
 
 
@@ -614,7 +614,7 @@ def remote_hosts(ask) -> list[tuple[str, hosts.Ssh]]:
             print(f"\nRemote host '{label}' ({machine.address}) is not connected, so it is not tested.")
             print("To test it too: connect to it with ctrl+s, w, h, then run this again.")
             continue
-        question = f"\nAlso test the remote host '{label}' ({machine.address})? It makes a throwaway workspace there and removes it. [y/N] "
+        question = f"\nAlso test the remote host '{label}' ({machine.address})? It makes a throwaway context there and removes it. [y/N] "
         if ask(question).strip().lower() == "y":
             chosen.append((label, machine))
     return chosen
@@ -633,16 +633,16 @@ def remote_sessions(host: hosts.Ssh) -> set[str]:
     return set(done.stdout.split())
 
 
-def remote_windows(ws_id: str, address: str) -> list[dict]:
-    """The kitty windows of a workspace on the host at `address`."""
-    return kc.windows_of_workspace(kr.ls(), ws_id, address)
+def remote_windows(ctx_id: str, address: str) -> list[dict]:
+    """The kitty windows of a context on the host at `address`."""
+    return kc.windows_of_context(kr.ls(), ctx_id, address)
 
 
 def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
-    """The life of a workspace on a remote host whose connection is open: create, open, split, close, reattach, kill.
+    """The life of a context on a remote host whose connection is open: create, open, split, close, reattach, kill.
 
     The split is made by the key-bound kitten, so kitty hands the work to a background
-    process, as it does for a key pressed in a remote window. The rest calls the workspaces
+    process, as it does for a key pressed in a remote window. The rest calls the contexts
     package from this window, as the picker does. Everything made on the host is removed again.
     """
     say = f"remote {label}: "
@@ -659,8 +659,8 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
     if missing:
         return
 
-    def there():  # the workspace as its machine's store holds it now
-        stored = storage.load(ws.id, host)
+    def there():  # the context as its machine's store holds it now
+        stored = storage.load(ctx.id, host)
         if stored is not None:
             for tab in stored.tabs:
                 for win in tab.windows:
@@ -677,7 +677,7 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
         return [w.state for t in stored.tabs for w in t.windows] if stored else []
 
     def windows() -> list[dict]:
-        return remote_windows(ws.id, host.address)
+        return remote_windows(ctx.id, host.address)
 
     def running(*names: str) -> bool:  # whether all of these zmx sessions run on the host
         return set(names) <= remote_sessions(host)
@@ -685,15 +685,15 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
     def ended(*names: str) -> bool:
         return not set(names) & remote_sessions(host)
 
-    ws = actions.create_workspace(f"selftest-remote-{os.getpid()}", host)
-    # Every session opened here, for the cleanup. Seeded with the workspace's initial window
-    # before open_workspace() runs, so cleanup still knows it if the connection drops between
+    ctx = actions.create_context(f"selftest-remote-{os.getpid()}", host)
+    # Every session opened here, for the cleanup. Seeded with the context's initial window
+    # before open_context() runs, so cleanup still knows it if the connection drops between
     # launching the window and saving the store entry.
-    started: list[str] = [w.id for t in ws.tabs for w in t.windows]
+    started: list[str] = [w.id for t in ctx.tabs for w in t.windows]
     try:
-        result = kr.open_workspace(ws, anchor=None, new_os_window=True, host=host)
+        result = kr.open_context(ctx, anchor=None, new_os_window=True, host=host)
         opened = result == "opened" and wait_for(lambda: len(windows()) == 1, REMOTE_WAIT)
-        check(say + "a new workspace opens in a window that carries the host", opened, f"{result}; windows: {len(windows())}")
+        check(say + "a new context opens in a window that carries the host", opened, f"{result}; windows: {len(windows())}")
         if not opened:
             return
         first = windows()[0]
@@ -701,7 +701,7 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
         if first_session not in started:
             started.append(first_session)
         check(say + "it is stored on the host, marked open, and not on this machine",
-              states() == [STATE_OPEN] and storage.load(ws.id) is None, f"there: {states()}; here: {storage.load(ws.id) is not None}")
+              states() == [STATE_OPEN] and storage.load(ctx.id) is None, f"there: {states()}; here: {storage.load(ctx.id) is not None}")
         check(say + "its zmx session runs on the host", wait_for(lambda: running(first_session), REMOTE_WAIT), f"session {first_session}")
 
         run_kitten("new_window.py", "vsplit", on=first["id"])
@@ -723,13 +723,13 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
         kr.run_close(split["id"])
         check(say + "closing a window marks it detached on the host", wait_for(lambda: states() == [STATE_OPEN, STATE_DETACHED], REMOTE_WAIT), str(states()))
         check(say + "its zmx session survives the window closing", running(split_session), f"session {split_session}")
-        listed = [it["win_id"] for it in actions.detached_windows(kr.ls(), host) if it["ws_id"] == ws.id]
+        listed = [it["win_id"] for it in actions.detached_windows(kr.ls(), host) if it["ctx_id"] == ctx.id]
         check(say + "the host's detached list shows that window", listed == [split_session], str(listed))
-        kr.reattach_window(ws.id, split_session, host)
+        kr.reattach_window(ctx.id, split_session, host)
         check(say + "reattaching brings it back", wait_for(lambda: len(windows()) == 2 and states() == [STATE_OPEN, STATE_OPEN], REMOTE_WAIT),
               f"windows: {len(windows())}; states: {states()}")
 
-        killed = actions.kill_workspace(ws.id, me, host)
+        killed = actions.kill_context(ctx.id, me, host)
         gone = wait_for(lambda: not windows() and there() is None and ended(first_session, split_session), REMOTE_WAIT)
         check(say + "kill closes its windows here, ends its sessions there and deletes it there", killed == 2 and gone,
               f"killed={killed}; windows: {len(windows())}; stored: {there() is not None}")
@@ -746,12 +746,12 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
             pass
         try:
             if there() is not None:
-                actions.kill_workspace(ws.id, me, host)
-                print(f"cleanup: killed the leftover selftest workspace on {host.address}")
+                actions.kill_context(ctx.id, me, host)
+                print(f"cleanup: killed the leftover selftest context on {host.address}")
         except Exception as e:
-            print(f"cleanup failed on {host.address}, remove by hand: the workspace {ws.id} ({e})")
+            print(f"cleanup failed on {host.address}, remove by hand: the context {ctx.id} ({e})")
         try:
-            # Any session that survived killing the workspace (an unrecorded split, or a kill that failed).
+            # Any session that survived killing the context (an unrecorded split, or a kill that failed).
             left = sorted(set(started) & remote_sessions(host))
         except Exception as e:
             if started:
@@ -780,7 +780,7 @@ def check_remote(label: str, host: hosts.Ssh, me: int) -> None:
         for w in windows():
             try:
                 kr.run_close(w["id"])
-                print("cleanup: closed a leftover window of the selftest workspace")
+                print("cleanup: closed a leftover window of the selftest context")
             except Exception as e:
                 print(f"cleanup failed, close by hand: kitty window {w['id']} ({e})")
 

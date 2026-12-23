@@ -14,8 +14,8 @@ _HERE = os.environ.get("KITTY_CONFIG_DIRECTORY") or os.path.expanduser("~/.confi
 if _HERE not in sys.path:  # kittens may not have their own dir on sys.path
     sys.path.insert(0, _HERE)
 
-from workspaces import actions  # noqa: E402
-from workspaces.kitten_util import quiet, run_in_kitty  # noqa: E402
+from contexts import actions  # noqa: E402
+from contexts.kitten_util import quiet, run_in_kitty  # noqa: E402
 
 
 def main(args: list[str]) -> str:

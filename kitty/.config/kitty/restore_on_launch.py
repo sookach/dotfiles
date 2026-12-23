@@ -1,7 +1,7 @@
-"""Startup restore (opt-in): reopen the workspaces that were open last time, one OS window each.
+"""Startup restore (opt-in): reopen the contexts that were open last time, one OS window each.
 
 Enabled by a `startup_session` line in kitty.conf that runs this file. See DESIGN.md.
-It runs in a kitty window and drives kitty with `kitten @`, so workspaces/startup.session
+It runs in a kitty window and drives kitty with `kitten @`, so contexts/startup.session
 launches that window with --allow-remote-control.
 """
 
@@ -17,24 +17,24 @@ _HERE = os.environ.get("KITTY_CONFIG_DIRECTORY") or os.path.expanduser(
 if _HERE not in sys.path:  # kittens may not have their own dir on sys.path
     sys.path.insert(0, _HERE)
 
-from workspaces import kitty_remote, storage  # noqa: E402
-from workspaces.kitten_util import quiet  # noqa: E402
+from contexts import kitty_remote, storage  # noqa: E402
+from contexts.kitten_util import quiet  # noqa: E402
 
 
 def main(args: list[str]) -> str:
     errors: list[str] = []
-    for ws_id in storage.load_open_ids():
-        name = ws_id
-        try:  # keep going: one broken workspace should not block the rest
-            ws = storage.load(ws_id)  # raises for a damaged file
-            if ws is None:
+    for ctx_id in storage.load_open_ids():
+        name = ctx_id
+        try:  # keep going: one broken context should not block the rest
+            ctx = storage.load(ctx_id)  # raises for a damaged file
+            if ctx is None:
                 continue
-            name = ws.label
-            kitty_remote.open_workspace(ws, anchor=None, new_os_window=True)
+            name = ctx.label
+            kitty_remote.open_context(ctx, anchor=None, new_os_window=True)
         except Exception as e:
             errors.append(f"{name}: {e}")
     if errors:
-        print("Some workspaces failed to restore:")
+        print("Some contexts failed to restore:")
         for e in errors:
             print(f"  {e}")
         try:
