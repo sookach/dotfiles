@@ -292,6 +292,10 @@ close context window, detached windows, remote hosts.
 
 Lists use fzf when it's installed (fuzzy search, arrow keys), and a numbered prompt otherwise.
 In the detached list: Enter reattaches, ctrl-x prunes, F3 prunes all.
+fzf has the colors it has in the shell. The picker is started without one, so `themes/cracked.conf`
+sets `FZF_DEFAULT_OPTS` to what `.zshrc` sets. (kitty can read it from the login shell instead, with
+`env read_from_shell=`. That holds up every start of kitty until the shell is done, or for 1.5
+seconds, after which there are no colors.)
 
 kitty.conf defines an action alias for each command (`ctx_*`), so a key can be mapped to any
 of them by name. Four are: cmd+shift+p (`ctx_menu`), cmd+k and ctrl+s, w, m (`ctx_open_context`),
@@ -309,7 +313,10 @@ the key was pressed in.
   shows an error in the others. There the picker opens in a tab.
 - In the panel, cmd+k and cmd+shift+p close it, and the keys for a new tab or split do nothing:
   the panel is an OS window, so they would open inside it.
-- `panel_watcher.py` hides the tab bar in the panel.
+- `panel_watcher.py` hides the tab bar in the panel, rounds its corners and draws a line around
+  it in `active_border_color`. kitty has no setting for these. The tab bar is an attribute of
+  kitty's own object for the OS window; the corners are set on the macOS window itself, through
+  the Objective-C runtime (`ctypes`). `RADIUS = 0` in that file turns the corners and line off.
 - It does not close when it loses the focus. kitty can only hide it then, and the picker would
   stay behind, running.
 - kitty's quick-access-terminal kitten is not used: it is a kitty of its own, so the picker in

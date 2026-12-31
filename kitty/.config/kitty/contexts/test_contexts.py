@@ -1824,15 +1824,90 @@ class PanelTests(unittest.TestCase):
         lines = [l for l in (CONFIG_DIR / "kitty.conf").read_text().splitlines() if l and not l.startswith("#")]
         self.assertEqual(lines[-1], "globinclude contexts/panel-${KITTY_OS}.conf")
 
+    def test_the_panel_has_the_colors_of_the_theme(self) -> None:
+        self.assertNotIn("--color", (CONFIG_DIR / "contexts" / "panel-macos.conf").read_text())
+
+    def test_fzf_has_the_colors_it_has_in_the_shell(self) -> None:
+        zshrc = CONFIG_DIR.parents[2] / "zsh/.zshrc"
+        if not zshrc.exists():
+            self.skipTest("no .zshrc beside this configuration")
+        block = zshrc.read_text().split("local -a c=(", 1)[1].split("\n  )", 1)[0]
+        want = "env FZF_DEFAULT_OPTS=--color=" + ",".join(shlex.split(block))
+        self.assertIn(want, (CONFIG_DIR / "themes" / "cracked.conf").read_text().splitlines())
+
+    def watcher(self) -> dict:
+        return runpy.run_path(str(CONFIG_DIR / "contexts" / "panel_watcher.py"))
+
     def test_the_watcher_hides_the_tab_bar_once(self) -> None:
-        watcher = runpy.run_path(str(CONFIG_DIR / "contexts" / "panel_watcher.py"))
+        watcher = self.watcher()
         tabs = mock.Mock(tab_bar_hidden=False)
-        boss, window = mock.Mock(os_window_map={3: tabs}), mock.Mock(os_window_id=3)
+        boss, window = mock.Mock(os_window_map={3: tabs}), types.SimpleNamespace(os_window_id=3)
         tabs.resize.side_effect = lambda **_: watcher["on_resize"](boss, window, {})  # as kitty does
-        watcher["on_resize"](boss, window, {})
+        with mock.patch.object(sys, "platform", "linux"):
+            watcher["on_resize"](boss, window, {})
         self.assertTrue(tabs.tab_bar_hidden)
         tabs.mark_tab_bar_dirty.assert_called_once_with()
         tabs.resize.assert_called_once_with(only_tabs=True)
+
+    def test_a_style_that_fails_stops_neither_the_other_nor_kitty(self) -> None:
+        watcher = self.watcher()
+        styled = []
+
+        def round_corners(boss, os_window_id) -> None:
+            styled.append(os_window_id)
+
+        boss, window = mock.Mock(os_window_map={}), types.SimpleNamespace(os_window_id=3)  # hide_tab_bar: KeyError
+        with mock.patch.dict(watcher["on_resize"].__globals__, {"round_corners": round_corners}), \
+                mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            watcher["on_resize"](boss, window, {})
+        self.assertEqual(styled, [3])
+        self.assertIn("panel_watcher hide_tab_bar: 3", err.getvalue())
+
+    def test_the_calls_that_round_the_corners(self) -> None:
+        """Against a stand-in for the Objective-C runtime: which object gets which message, with which types."""
+        import ctypes
+
+        names: dict[int, str] = {}
+        sent = []
+        answers = {"sharedApplication": 11, "windowWithWindowNumber:": 12, "contentView": 13, "layer": 14}
+
+        def register(name: bytes) -> int:
+            names[len(names) + 100] = name.decode()
+            return len(names) + 99
+
+        def prototype(returns, *types_):
+            def call(target, selector, *args):
+                self.assertEqual(len(args), len(types_) - 2)
+                sent.append((target, names[selector], *args, *[t.__name__ for t in types_[2:]]))
+                return answers.get(names[selector])
+            return lambda address: call
+
+        runtime, graphics = mock.Mock(), mock.Mock()
+        runtime.objc_getClass.return_value = 10
+        runtime.sel_registerName.side_effect = register
+        graphics.CGColorCreateGenericRGB.return_value = 15
+        libraries = lambda path: runtime if "libobjc" in path else graphics
+        with mock.patch.object(ctypes, "CDLL", side_effect=libraries), mock.patch.object(ctypes, "CFUNCTYPE", prototype), \
+                mock.patch.object(ctypes, "cast", return_value=mock.Mock(value=1)):
+            self.watcher()["style_cocoa_window"](7, 10.0, 1.0, (0.5, 0.5, 0.5))
+            self.assertEqual(sent, [
+                (10, "sharedApplication"),
+                (11, "windowWithWindowNumber:", 7, "c_long"),
+                (12, "contentView"),
+                (13, "setWantsLayer:", True, "c_bool"),
+                (13, "layer"),
+                (14, "setCornerRadius:", 10.0, "c_double"),
+                (14, "setMasksToBounds:", True, "c_bool"),
+                (12, "setOpaque:", False, "c_bool"),
+                (14, "setBorderColor:", 15, "c_void_p"),
+                (14, "setBorderWidth:", 1.0, "c_double"),
+            ])
+            graphics.CGColorRelease.assert_called_once_with(15)
+            answers["windowWithWindowNumber:"] = None  # no such window: stop, and send nothing to it
+            sent.clear()
+            with self.assertRaisesRegex(RuntimeError, "contentView"):
+                self.watcher()["style_cocoa_window"](7, 10.0, 1.0, None)
+            self.assertEqual(len(sent), 2)
 
 
 class DamagedOpenListTests(_StoreTest):
