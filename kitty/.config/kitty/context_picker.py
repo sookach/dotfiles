@@ -1,12 +1,12 @@
 """The picker: the context command menu. See DESIGN.md and contexts/menu.py.
 
-Run with no arguments for the base menu (cmd+k), or with `--command <name>` to run one command
+Run with no arguments for the base menu (cmd+shift+p), or with `--command <name>` to run one command
 directly (the command palette and the other keys use that). `--anchor <id>` is the window the user came
 from. The picker runs in its own tab (full window size, not zmx-backed) and ends when the
 command does. It drives kitty with `kitten @`, so every launch of it passes
 --allow-remote-control (kitty.conf, and kitty_remote.launch_picker_os_window for cmd+n).
 
-  --command select              pick a context to open (ctrl+s w m, cmd+n)
+  --command select              pick a context to open, here or on a remote host (cmd+k, cmd+n)
   --command detached            detached windows: Enter reattaches, ctrl-x prunes, F3 prunes all
   --command kill_context      pick a context to kill
   --command hosts               remote hosts: add, connect, open or start a context on one

@@ -593,10 +593,12 @@ class Ssh:
     security key ask for a touch behind their back, or hang waiting for one.
     """
 
-    def __init__(self, address: str) -> None:
+    def __init__(self, address: str, timeout: float = SSH_TIMEOUT) -> None:
+        """`timeout`: how many seconds one command may take before it counts as unanswered."""
         if not isinstance(address, str) or not _ADDRESS.fullmatch(address):
             raise ValueError(f"not an ssh address: {address!r}")
         self.address = address
+        self._timeout = timeout
 
     def _control_path(self) -> str:
         """The socket of the shared connection. Derived from the address by us, not by ssh's
@@ -674,12 +676,14 @@ class Ssh:
             return False
         return True
 
-    def _run(self, script: str, data: bytes | None = None, timeout: float = SSH_TIMEOUT) -> bytes:
+    def _run(self, script: str, data: bytes | None = None, timeout: float | None = None) -> bytes:
         """Run a shell script on the machine through the shared connection; return what it prints.
 
         `data` is what the script reads on its standard input; without it there is nothing to read.
-        NoAnswer if the machine has not answered after `timeout` seconds.
+        NoAnswer if the machine has not answered after `timeout` seconds (without one, this
+        host's own).
         """
+        timeout = self._timeout if timeout is None else timeout
         # One word, quoted for the remote login shell, which hands the script to sh.
         argv = [*self._ssh(*_REUSE), "sh -c " + shlex.quote(script)]
         feed = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}

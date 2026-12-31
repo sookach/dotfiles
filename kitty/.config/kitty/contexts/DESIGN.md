@@ -176,11 +176,11 @@ startup. Restart kitty after changing either.
 | ctrl+s, x | Detach: close the kitty window; zmx keeps running; state becomes `detached` |
 | cmd+shift+w | Close this context's windows in this OS window: detached, not killed. Plain windows in that OS window stay |
 | ctrl+s, shift+x | Kill one window: `zmx kill`, remove it from the store, close it |
-| cmd+k | The command menu: every context command, including the detached-windows list and remote hosts. In its own tab, anchored to the window you came from. Full window size, not zmx-backed; closes when done |
+| cmd+k | Context picker (`--command select`): open a context or switch to one, on this machine or a remote host; start one; add a host. In its own tab, as the menu is. ctrl+s, w, m does the same |
+| cmd+shift+p | The command menu: every context command, including the detached-windows list and remote hosts. In its own tab, anchored to the window you came from. Full window size, not zmx-backed; closes when done |
 | ctrl+s, w, r | Rename the current context (label only) |
 | ctrl+s, shift+t | Rename this window's tab: the saved label and kitty's title change together, so the name survives a restart |
 | ctrl+s, w, k | Kill a context: pick one and confirm. Its zmx sessions end, its windows close, and it is deleted. No undo |
-| ctrl+s, w, m | Context picker (`--command select`): open a context or switch to one. In its own tab, as the menu is |
 | ctrl+s, w, h | Remote hosts: add one, connect to it (the login), open a context stored on it or start one there |
 | ctrl+s, w, t | Run the live self-test (`context_selftest.py`) in its own tab. It then offers to test each remote host that is connected |
 
@@ -207,7 +207,20 @@ startup. Restart kitty after changing either.
 - The watcher runs inside kitty's process. It may only import the pure
   `contexts` package, never kitten or kitty-internal modules.
 
-## Opening a context (ctrl+s, w, m)
+## Opening a context (cmd+k)
+
+The list starts with "New context" and "Add remote host". Then come this machine's contexts,
+and then those of each saved host, by the host's name. Once a host is saved, each context's row
+starts with the machine it is on (`local`, or the host's name). fzf has no headings that cannot be picked,
+and a heading would be lost once a search has filtered the list; the name in the row can be
+searched for as well.
+
+- This machine's rows are shown at once. The hosts are asked at the same time, in the
+  background, and their rows are added in the order of their names (`choose(more=...)`).
+- Opening the list never logs in. A host that is not connected has one row that says so, and
+  Enter on it logs in and lists that host's contexts. So has a host that does not answer
+  within 5 seconds, has no contexts, or has damaged files.
+- Without fzf, the numbered prompt appears once every host has answered.
 
 The picker runs in its own tab and is anchored to the window the user was in (the "anchor").
 kitty.conf passes it as `--anchor @active-kitty-window-id`. For cmd+n the picker is the only
@@ -270,7 +283,7 @@ Off by default.
 ## The command menu (picker)
 
 Every custom command lives in one menu. The picker (`context_picker.py`, logic in
-`contexts/menu.py`) runs in its own tab. With no arguments it shows the base menu, which is what cmd+k opens; with
+`contexts/menu.py`) runs in its own tab. With no arguments it shows the base menu, which is what cmd+shift+p opens; with
 `--command <name>` it runs one command directly, which is how the command palette and the other keys use it.
 
 Base menu: select context (with New context at the top), new context (asks for a name),
@@ -281,7 +294,7 @@ Lists use fzf when it's installed (fuzzy search, arrow keys), and a numbered pro
 In the detached list: Enter reattaches, ctrl-x prunes, F3 prunes all.
 
 kitty.conf defines an action alias for each command (`ctx_*`), so a key can be mapped to any
-of them by name. Four are: cmd+k (`ctx_menu`), ctrl+s, w, m (`ctx_open_context`),
+of them by name. Four are: cmd+shift+p (`ctx_menu`), cmd+k and ctrl+s, w, m (`ctx_open_context`),
 ctrl+s, w, k (`ctx_kill_context`) and ctrl+s, w, h (`ctx_hosts`).
 
 ## Remote hosts
@@ -306,6 +319,7 @@ What works:
 - ctrl+s, w, h (the menu's "Remote hosts") lists the saved hosts. "Add a host" saves one,
   ctrl-x forgets one, and Enter connects to one and lists the contexts stored on it.
 - In that list, Enter opens a context, and the first row starts a new one on the host.
+  cmd+k lists the contexts of every connected host beside this machine's (Opening a context).
   "New context" elsewhere in the menu asks which machine it is for, once a host is saved.
 - A window of a remote context runs `ssh -t` through the shared connection and attaches
   to the zmx session there, starting in the window's stored directory if it exists on that
@@ -372,8 +386,8 @@ mark the windows detached in the host's store, one after the other under the loc
 
 Not built yet, for a context on another machine:
 
-- Startup restore, and the list of contexts that ctrl+s, w, m opens: both hold this
-  machine's contexts only. Restoring a remote context at startup would need a login.
+- Startup restore: it holds this machine's contexts only. Restoring a remote context at
+  startup would need a login.
 - A window that is closed while its connection is gone stays marked open in the host's
   store, because the store cannot be reached. That mark only feeds the "N detached" count
   in the list of contexts. Whether a window is open is always read from kitty itself, so

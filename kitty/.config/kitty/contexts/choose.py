@@ -6,9 +6,12 @@ tested without fzf. See DESIGN.md.
 
 from __future__ import annotations
 
+import itertools
 import os
 import shutil
 import subprocess
+import threading
+from typing import Iterable
 
 FZF_FALLBACK = "/opt/homebrew/bin/fzf"
 
@@ -48,25 +51,59 @@ def _one_line(label: str) -> str:
     return " ".join(label.splitlines())
 
 
+def _run_fed(argv: list[str], labels: Iterable[str]) -> tuple[int, str]:
+    """Run fzf and hand it the labels one by one, as they come. Returns (exit status, output).
+
+    The labels are read in a thread of their own. When the user is done before the last one has
+    come, nobody waits for it: the thread ends with the program.
+    """
+    fzf = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+    def feed() -> None:
+        try:
+            with fzf.stdin as rows:
+                for i, label in enumerate(labels):
+                    rows.write(f"{i}\t{_one_line(label)}\n")
+                    rows.flush()
+        except BrokenPipeError:
+            pass  # fzf has ended
+
+    threading.Thread(target=feed, daemon=True).start()
+    out = fzf.stdout.read()
+    return fzf.wait(), out
+
+
 def choose(
-    items: list[str], prompt: str, expect: tuple[str, ...] = (), header: str | None = None
+    items: list[str],
+    prompt: str,
+    expect: tuple[str, ...] = (),
+    header: str | None = None,
+    more: Iterable[str] = (),
 ) -> tuple[str | None, int] | None:
     """Ask the user to pick one of `items`. Returns (key, index), or None if cancelled.
 
     `expect` lists keys that also end the pick (e.g. "ctrl-x"); the key is returned.
     `header` is a notice shown above the list. It cannot be picked.
+    `more` gives further items, numbered on from `items`, that take time to find: fzf shows
+    `items` at once and adds these as they come. The numbered prompt waits for all of them.
     """
     if not items:
         return None
     fz = fzf_bin()
     if fz:
-        feed = "\n".join(f"{i}\t{_one_line(label)}" for i, label in enumerate(items))
-        res = subprocess.run([fz, *fzf_args(prompt, expect, header)], input=feed, capture_output=True, text=True)
-        if res.returncode != 0:  # 1: no match, 130: cancelled
+        argv = [fz, *fzf_args(prompt, expect, header)]
+        if more:
+            status, out = _run_fed(argv, itertools.chain(items, more))
+        else:
+            feed = "\n".join(f"{i}\t{_one_line(label)}" for i, label in enumerate(items))
+            res = subprocess.run(argv, input=feed, capture_output=True, text=True)
+            status, out = res.returncode, res.stdout
+        if status != 0:  # 1: no match, 130: cancelled
             return None
-        key, index = parse_fzf_output(res.stdout, expect)
+        key, index = parse_fzf_output(out, expect)
         return None if index is None else (key, index)
 
+    items = [*items, *more]
     if header:
         print(header)
     for i, label in enumerate(items, start=1):

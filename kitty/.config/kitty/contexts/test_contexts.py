@@ -1200,6 +1200,47 @@ class ChooseTests(unittest.TestCase):
         self.assertEqual(ch.parse_fzf_output("\n2\tlabel\n", ("ctrl-x",)), (None, 2))  # Enter
         self.assertEqual(ch.parse_fzf_output("\n", ("ctrl-x",)), (None, None))
 
+    def test_items_that_come_later_are_added_to_the_list(self) -> None:
+        from contexts import choose as ch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fzf = pathlib.Path(tmp) / "fzf"
+            # Shows the first row before the second exists, then picks the last one it was given.
+            fzf.write_text(f"#!/bin/sh\nread -r row; echo > {tmp}/shown; while read -r row; do last=$row; done; echo \"$last\"\n")
+            fzf.chmod(0o755)
+
+            def more():
+                deadline = time.monotonic() + 5
+                while not os.path.exists(f"{tmp}/shown") and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                yield "late" if os.path.exists(f"{tmp}/shown") else "the first row was held back"
+                yield "two\nlines"
+
+            with mock.patch.object(ch, "fzf_bin", return_value=str(fzf)):
+                self.assertEqual(ch.choose(["a"], "x> ", more=more()), (None, 2))
+        with mock.patch.object(ch, "fzf_bin", return_value=None), mock.patch("builtins.input", return_value="2"), mock.patch("builtins.print"):
+            self.assertEqual(ch.choose(["a"], "x> ", more=iter(["b"])), (None, 1))
+
+    def test_a_pick_does_not_wait_for_items_that_never_come(self) -> None:
+        from contexts import choose as ch
+        import threading
+
+        never = threading.Event()
+        self.addCleanup(never.set)
+
+        def more():
+            never.wait(20)
+            yield "late"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fzf = pathlib.Path(tmp) / "fzf"
+            fzf.write_text('#!/bin/sh\nread -r row; echo "$row"\n')
+            fzf.chmod(0o755)
+            started = time.monotonic()
+            with mock.patch.object(ch, "fzf_bin", return_value=str(fzf)):
+                self.assertEqual(ch.choose(["a"], "x> ", more=more()), (None, 0))
+            self.assertLess(time.monotonic() - started, 10)
+
     def test_numbered_fallback_when_fzf_missing(self) -> None:
         from contexts import choose as ch
 
@@ -1737,15 +1778,15 @@ class KeymapConfigTests(unittest.TestCase):
     def test_the_keys_of_the_picker_commands(self) -> None:
         self.assertEqual(
             self.ctx_keys,
-            {"cmd+k": "ctx_menu", "ctrl+s>w>m": "ctx_open_context", "ctrl+s>w>k": "ctx_kill_context", "ctrl+s>w>h": "ctx_hosts"},
+            {"cmd+shift+p": "ctx_menu", "cmd+k": "ctx_open_context", "ctrl+s>w>m": "ctx_open_context", "ctrl+s>w>k": "ctx_kill_context", "ctrl+s>w>h": "ctx_hosts"},
         )
 
-    def test_the_context_list_is_what_its_alias_runs_and_each_of_the_two_keys_is_mapped_once(self) -> None:
+    def test_the_context_list_is_what_its_alias_runs_and_each_key_is_mapped_once(self) -> None:
         open_context = self.aliases["ctx_open_context"]
         self.assertEqual(open_context[open_context.index("--command") + 1], "select")
         words = [line.split() for line in (CONFIG_DIR / "kitty.conf").read_text().splitlines()]
         mapped = [w[1] for w in words if len(w) > 2 and w[0] == "map"]
-        for key in ("cmd+k", "ctrl+s>w>m"):
+        for key in ("cmd+k", "cmd+shift+p", "ctrl+s>w>m"):
             self.assertEqual(mapped.count(key), 1, key)
 
     def test_every_mapped_alias_is_defined(self) -> None:
@@ -1880,9 +1921,9 @@ class ScriptedUI:
         self.items: list[list[str]] = []  # what each list showed
         self.headers: list[str | None] = []  # the notice above each list
 
-    def choose(self, items, prompt, expect=(), header=None):
+    def choose(self, items, prompt, expect=(), header=None, more=()):
         self.prompts.append(prompt)
-        self.items.append(list(items))
+        self.items.append([*items, *more])
         self.headers.append(header)
         return self.picks.pop(0)
 
@@ -1914,7 +1955,7 @@ class MenuTests(_StoreTest):
 
         a = ops.new_context("alpha")
         storage.save(a)
-        ui = ScriptedUI(picks=[(None, 1)])  # index 1 = the first context (index 0 is New context)
+        ui = ScriptedUI(picks=[(None, 2)])  # the first context, after New context and Add remote host
         with mock.patch.object(menu.kr, "open_context", return_value="opened") as opn:
             self.assertTrue(menu.run("select", self._ctx(), ui.as_ui()))
         ctx_arg, anchor = opn.call_args[0][0], opn.call_args[0][1]
@@ -1948,11 +1989,11 @@ class MenuTests(_StoreTest):
         a = ops.new_context("alpha")
         storage.save(a)
         self._damage()
-        ui = ScriptedUI(picks=[(None, 1)])  # index 0 is New context
+        ui = ScriptedUI(picks=[(None, 2)])  # after New context and Add remote host
         with mock.patch.object(menu.kr, "open_context", return_value="opened") as opn:
             self.assertTrue(menu.run("select", self._ctx(), ui.as_ui()))
         self.assertEqual(opn.call_args[0][0].id, a.id)
-        self.assertEqual(len(ui.items[0]), 2)  # New context + alpha; the damaged file is not an entry
+        self.assertEqual(len(ui.items[0]), 3)  # New context, Add remote host, alpha; the damaged file is not an entry
         self.assertTrue(ui.headers[0].startswith("skipped ctx-deadbeef.json: "))
 
         kill_ui = ScriptedUI(picks=[(None, 0)], confirms=[False])
@@ -2627,7 +2668,7 @@ class ZmxSettingTests(_StoreTest):
         storage.save(ctx)
         # The picker (window 8) was started from window 5, an ordinary window in no context.
         fake = FakeKitty([{"id": 1, "tabs": [{"id": 2, "windows": [{"id": 5, "user_vars": {}}, {"id": 8, "user_vars": {}}]}]}])
-        ui = ScriptedUI(picks=[(None, 1)])  # index 1 = the context (index 0 is New context)
+        ui = ScriptedUI(picks=[(None, 2)])  # the context, after New context and Add remote host
         with mock.patch.object(kr, "_run", side_effect=fake):
             self.assertFalse(menu.run("select", menu.Caller(anchor=5, self_id=8), ui.as_ui()))
         self.assertIn("is not a program", ui.said[-1])
@@ -4990,6 +5031,92 @@ class RemoteMenuTests(_SshTest):
         self.assertEqual([w.label for w in storage.list_all()], ["here"])
         self.assertEqual(self.log.read_text(), "")
         self.assertFalse([word for word in self.launches()[0] if word.startswith("kitty_host=")])
+
+    def test_the_context_list_has_this_machine_first_and_then_each_host(self) -> None:
+        from contexts import menu
+
+        here, there = ops.new_context("zeta"), self.remote_context("api")
+        storage.save(here)
+        hosts.add("Another", "other.example")  # not connected
+        self.host.connect()
+        ui = ScriptedUI(picks=[None])
+        self.assertTrue(self.run_menu("select", ui))
+        self.assertEqual(ui.items, [[
+            "New context",
+            "Add remote host",
+            f"local    {menu.ctx_label(here)}",
+            "Another  [not connected: Enter logs in]",
+            f"devbox   {menu.ctx_label(there)}",
+        ]])
+        self.assertEqual(self.logged("LOGIN"), 1)  # the one above
+
+    def test_a_context_on_a_host_opens_from_the_context_list(self) -> None:
+        storage.save(ops.new_context("here"))
+        first, second = self.remote_context("alpha"), self.remote_context("beta")
+        self.host.connect()
+        for row, ctx in ((3, first), (4, second)):
+            with self.subTest(row=row):
+                self.fake.calls.clear()
+                self.assertTrue(self.run_menu("select", ScriptedUI(picks=[(None, row)])))
+                (launch,) = self.launches()
+                self.assertIn(f"kitty_context={ctx.id}", launch)
+                self.assertIn("kitty_host=build.example", launch)
+
+    def test_a_context_on_a_host_without_zmx_is_not_opened_from_the_context_list(self) -> None:
+        self.remote_context("api")
+        self.host.connect()
+        self.use_config({"zmxPath": {"hosts": {"build.example": "/nonexistent/zmx"}}})
+        ui = ScriptedUI(picks=[(None, 2)])
+        self.assertFalse(self.run_menu("select", ui))
+        self.assertIn("/nonexistent/zmx is not a program there", ui.said[-1])
+        self.assertEqual(self.launches(), [])
+
+    def test_a_host_that_is_not_connected_logs_in_from_its_row(self) -> None:
+        ctx = self.remote_context("api")
+        ui = ScriptedUI(picks=[(None, 2), (None, 1)])  # its row, then the context in its own list
+        self.assertTrue(self.run_menu("select", ui))
+        self.assertEqual((ui.prompts, self.logged("LOGIN")), (["context> ", "devbox> "], 1))
+        self.assertIn(f"kitty_context={ctx.id}", self.launches()[0])
+
+    def test_a_connected_host_with_nothing_to_open_still_has_a_row(self) -> None:
+        self.host.connect()
+        ui = ScriptedUI(picks=[(None, 2), None])
+        self.assertTrue(self.run_menu("select", ui))
+        self.assertEqual(ui.items[0][2:], ["devbox  [no contexts: Enter starts one]"])
+        self.assertEqual(ui.items[1], ["New context on devbox"])
+
+    def test_damaged_files_on_a_host_are_counted_in_the_context_list_and_named_in_its_own(self) -> None:
+        self.remote_context("api")
+        (self.remote_store / "ctx-0000000d.json").write_text("{ truncated")
+        self.host.connect()
+        ui = ScriptedUI(picks=[(None, 3), None])
+        self.assertTrue(self.run_menu("select", ui))
+        self.assertEqual(ui.items[0][3], "devbox  [1 damaged file(s) skipped: Enter names them]")
+        self.assertIn("skipped ctx-0000000d.json", ui.headers[1])
+
+    def test_a_silent_host_does_not_hide_the_others(self) -> None:
+        self.host.connect()
+        silent = pathlib.Path(self._base.name) / "silent"
+        silent.touch()
+        ui = ScriptedUI(picks=[None])
+        with mock.patch.dict(os.environ, {"FAKE_SSH_SILENT": str(silent)}), mock.patch.object(hosts, "ANSWER_TIMEOUT", 0.3):
+            self.assertTrue(self.run_menu("select", ui))
+        self.assertEqual(ui.items[0][2:], ["devbox  [no answer: Enter tries again]"])
+
+    def test_add_remote_host_is_in_the_context_list(self) -> None:
+        hosts.remove("devbox")
+        ui = ScriptedUI(picks=[(None, 1), None], asks=["lab", "lab.example"])
+        self.assertTrue(self.run_menu("select", ui))
+        self.assertEqual((ui.items[0], hosts.saved()), (["New context", "Add remote host"], {"lab": "lab.example"}))
+
+    def test_a_damaged_list_of_hosts_is_named_above_the_context_list(self) -> None:
+        ctx = ops.new_context("here")
+        storage.save(ctx)
+        hosts.LOCAL.write(hosts.HOSTS_FILE, "{ truncated")
+        ui = ScriptedUI(picks=[(None, 2)])
+        self.assertTrue(self.run_menu("select", ui))
+        self.assertIn("skipped the remote hosts: hosts.json", ui.headers[0])
+        self.assertEqual(ui.said, ["opened: here"])
 
     def test_new_context_from_the_context_list_asks_where_too(self) -> None:
         ui = ScriptedUI(picks=[(None, 0), (None, 1)], asks=["there"])  # New context, then the host

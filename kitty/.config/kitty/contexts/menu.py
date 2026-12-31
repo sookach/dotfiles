@@ -9,8 +9,10 @@ split_right, split_down, rename_tab, kill_window, close_context_window, detached
 
 from __future__ import annotations
 
+import queue
+import threading
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterator
 
 from . import actions, hosts, storage
 from . import kitty_remote as kr
@@ -20,7 +22,7 @@ from .models import STATE_DETACHED, Context
 
 @dataclass
 class UI:
-    choose: Callable  # (items, prompt, expect=(), header=None) -> (key, index) | None
+    choose: Callable  # (items, prompt, expect=(), header=None, more=()) -> (key, index) | None
     ask: Callable  # (prompt) -> str | None; "" for a blank answer, None if cancelled
     confirm: Callable  # (prompt) -> bool
     say: Callable  # (message) -> None
@@ -85,16 +87,93 @@ def _pick_context(ui: UI, prompt: str, machine: hosts.Host) -> Context | None:
 
 
 def cmd_select(ui: UI, caller: Caller) -> None:
+    """Every context, this machine's first and then those of each remote host, to open one.
+
+    Once a host is saved each row starts with the machine it is on: the search finds that too,
+    and it still says where a context lives when the search has left only a few rows. This
+    machine's rows are there at once; a host's are added when it has answered.
+    """
     contexts, problems = storage.scan()
+    try:
+        saved = hosts.saved()
+    except ValueError as e:  # a damaged list of hosts must not stop a context on this machine
+        saved = {}
+        problems = [*problems, f"the remote hosts: {e}"]
+    width = max(map(len, ["local", *saved]))
+
+    def row(machine: str, text: str) -> str:
+        return f"{machine:<{width}}  {text}" if saved else text
+
+    # What each row does, in the order of the rows.
+    on_pick: list[Callable[[], None]] = [
+        lambda: cmd_new_context(ui, caller),
+        lambda: _add_host(ui, caller),
+        *(lambda ctx=ctx: _open(ui, caller, ctx) for ctx in contexts),
+    ]
+
+    def remote_rows() -> Iterator[str]:
+        for label, address, found, note in _contexts_on_hosts(saved):
+            machine = hosts.Ssh(address)
+            for ctx in found:
+                on_pick.append(lambda ctx=ctx, machine=machine: _open_remote(ui, caller, ctx, machine))
+                yield row(label, ctx_label(ctx))
+            if note:
+                on_pick.append(lambda label=label, machine=machine: _remote_contexts(ui, caller, label, machine))
+                yield row(label, note)
+
     picked = ui.choose(
-        ["New context"] + [ctx_label(w) for w in contexts], "context> ", header=_skipped(problems)
+        ["New context", "Add remote host", *(row("local", ctx_label(w)) for w in contexts)],
+        "context> ",
+        header=_skipped(problems),
+        more=remote_rows() if saved else (),
     )
-    if picked is None:
-        return
-    if picked[1] == 0:
-        return cmd_new_context(ui, caller)
-    ctx = contexts[picked[1] - 1]
+    if picked is not None:
+        on_pick[picked[1]]()
+
+
+def _contexts_on_hosts(saved: dict[str, str]) -> Iterator[tuple[str, str, list[Context], str | None]]:
+    """(name, address, contexts, note) of each saved host, by name. See _look_at_host.
+
+    All hosts are asked at the same time. Daemon threads: leaving the picker must not wait for
+    a host that does not answer.
+    """
+    waiting = []
+    for label in sorted(saved, key=str.lower):
+        answer: queue.SimpleQueue = queue.SimpleQueue()
+        threading.Thread(target=lambda a=saved[label], q=answer: q.put(_look_at_host(a)), daemon=True).start()
+        waiting.append((label, answer))
+    for label, answer in waiting:
+        yield (label, saved[label], *answer.get())
+
+
+def _look_at_host(address: str) -> tuple[list[Context], str | None]:
+    """The contexts on a host, and what else to say about it. Never raises, and never logs in.
+
+    The note becomes a row that leads to the host's own list (_remote_contexts), which logs in
+    if need be, names damaged files, and can start a context there.
+    """
+    try:
+        machine = hosts.Ssh(address, timeout=hosts.ANSWER_TIMEOUT)
+        if not machine.connected():
+            return [], "[not connected: Enter logs in]"
+        contexts, problems = storage.scan(machine)
+    except hosts.NoAnswer:
+        return [], "[no answer: Enter tries again]"
+    except Exception as e:
+        return [], f"[{e}]"
+    if problems:
+        return contexts, f"[{len(problems)} damaged file(s) skipped: Enter names them]"
+    return contexts, None if contexts else "[no contexts: Enter starts one]"
+
+
+def _open(ui: UI, caller: Caller, ctx: Context) -> None:
     result = kr.open_context(ctx, caller.anchor, close_window=caller.self_id)
+    ui.say(f"{result}: {ctx.label}")
+
+
+def _open_remote(ui: UI, caller: Caller, ctx: Context, machine: hosts.Ssh) -> None:
+    machine.check_zmx()  # a window whose zmx is missing closes the moment it opens
+    result = kr.open_context(ctx, caller.anchor, close_window=caller.self_id, host=machine)
     ui.say(f"{result}: {ctx.label}")
 
 
@@ -340,12 +419,10 @@ def _remote_contexts(ui: UI, caller: Caller, label: str, machine: hosts.Ssh) -> 
     )
     if picked is None:
         return
-    machine.check_zmx()  # a window whose zmx is missing closes the moment it opens
     if picked[1] == 0:
+        machine.check_zmx()
         return _new_context(ui, caller, machine)
-    ctx = contexts[picked[1] - 1]
-    result = kr.open_context(ctx, caller.anchor, close_window=caller.self_id, host=machine)
-    ui.say(f"{result}: {ctx.label}")
+    _open_remote(ui, caller, contexts[picked[1] - 1], machine)
 
 
 # ---- the menu -----------------------------------------------------------------

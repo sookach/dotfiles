@@ -235,8 +235,8 @@ def pick_entry(picker: int, text: str) -> bool:
 
     Never by position: the list also holds the user's real contexts, in an order this test
     does not control. With fzf, `text` is typed as the search and Enter is pressed only once
-    fzf's counter shows exactly one entry left. With the numbered prompt, the number printed
-    beside the entry is typed.
+    fzf's counter shows exactly one entry left (a spinner stands before it while rows still
+    come). With the numbered prompt, the number printed beside the entry is typed.
     """
     shown = window_text(picker)
     if "number (blank to cancel)" in shown:
@@ -246,7 +246,7 @@ def pick_entry(picker: int, text: str) -> bool:
         type_into(picker, numbers[0])
         return True
     kr._run(["send-text", "--match", f"id:{picker}", text])
-    if not wait_for(lambda: re.search(r"^\s*1/\d+\b", window_text(picker), re.M) is not None, timeout=4.0):
+    if not wait_for(lambda: re.search(r"^\W*1/\d+\b", window_text(picker), re.M) is not None, timeout=4.0):
         return False
     type_into(picker, "")  # Enter
     return True
@@ -422,8 +422,9 @@ def check_picker_commands() -> None:
     """All four `ctx_*` aliases that kitty.conf maps to keys, run by kitty the way the key runs them.
 
     ctrl+s, w, k (ctx_kill_context): kills a throwaway context through the picker.
-    cmd+k (ctx_menu): the command menu opens.
-    ctrl+s, w, m (ctx_open_context): the context list opens.
+    cmd+shift+p (ctx_menu): the command menu opens.
+    cmd+k (ctx_open_context): the context list opens. It reads the list of each host that is
+    connected already, and logs in to none.
     ctrl+s, w, h (ctx_hosts): the list of remote hosts opens. Nothing is picked, so no host is contacted.
 
     The kill list holds every real context too. The throwaway is chosen by its label, never
