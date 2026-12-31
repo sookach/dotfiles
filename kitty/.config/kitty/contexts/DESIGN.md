@@ -317,6 +317,11 @@ the key was pressed in.
   questions are asked with fzf too, so that they have it. kitty cannot round the panel itself.
   Its square corners lie outside the border, in the background of a kitty window, so over one
   they are not seen. Setting them on the macOS window was tried and had no effect.
+- fzf leaves its list on the screen when it ends (`--no-clear`), so the panel closes on the
+  picture it had. A message wipes the list first (`choose.say`).
+- The panel opens with a cursor in the color of its background, which `panel_watcher.py` puts where
+  the prompt will be. `choose.first_cursor` gives it its color just before fzf draws. Otherwise
+  `cursor_trail` draws a streak from the corner to the prompt.
 - `panel_watcher.py` hides the tab bar in the panel.
 - It does not close when it loses the focus. kitty can only hide it then, and the picker would
   stay behind, running.

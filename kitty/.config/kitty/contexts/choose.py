@@ -10,6 +10,7 @@ import itertools
 import os
 import shutil
 import subprocess
+import sys
 import threading
 from typing import Iterable
 
@@ -20,6 +21,28 @@ PANEL_BORDER = ("--border=rounded", "--color=border:#b8b8b8")  # the color of th
 def in_panel() -> bool:
     """Whether this runs in the floating panel, which has no frame of its own (panel-macos.conf)."""
     return os.environ.get("CTX_PANEL") == "1"
+
+
+SHOW_CURSOR = "\033]12;#ffffff\033\\"  # the color of the theme's cursor
+_cursor_waits = True  # until the first list or question of this program
+
+
+def first_cursor(prompt: str | None) -> None:
+    """In the panel, before the first list or question: make the cursor visible, after the prompt.
+
+    With cursor_trail, kitty draws a streak when the cursor jumps from the corner to the prompt.
+    So the panel opens with a cursor in the color of its background (panel-macos.conf), and
+    panel_watcher.py puts it where the prompt will be: the streak is over, unseen, by now.
+    fzf leaves the cursor there until it draws, if the alternate screen is on already.
+    None: no fzf follows, so only show the cursor.
+    """
+    global _cursor_waits
+    if in_panel() and _cursor_waits:
+        _cursor_waits = False
+        # Row 2, below the border. Two columns for the border and the space beside it.
+        place = "" if prompt is None else f"\033[?1049h\033[2;{len(prompt) + 3}H"
+        sys.stdout.write(place + SHOW_CURSOR)
+        sys.stdout.flush()
 
 
 def fzf_bin() -> str | None:
@@ -37,8 +60,18 @@ def fzf_args(prompt: str, expect: tuple[str, ...] = (), header: str | None = Non
     if header:
         args += ["--header", header]
     if in_panel():
-        args += PANEL_BORDER
+        # --no-clear: the list stays as it is until the panel closes. Otherwise fzf wipes it and
+        # puts the cursor in the corner first, which shows for a moment (with cursor_trail, as a blip).
+        args += [*PANEL_BORDER, "--no-clear"]
     return args
+
+
+def say(message: str) -> None:
+    """Print a message. In the panel, wipe the list first that fzf left on the screen."""
+    first_cursor(None)
+    if in_panel():
+        print("\033[?1049l", end="")  # back from fzf's screen to the normal one
+    print(message, flush=True)
 
 
 def ask(prompt: str) -> str | None:
@@ -49,10 +82,12 @@ def ask(prompt: str) -> str | None:
     fz = fzf_bin() if in_panel() else None
     if fz:
         argv = [fz, "--print-query", "--info=hidden", "--no-separator", *fzf_args(prompt)]
+        first_cursor(prompt)
         done = subprocess.run(argv, input="", stdout=subprocess.PIPE, text=True)
         if done.returncode not in (0, 1):  # 1: nothing matched, which is so for every answer
             return None
         return done.stdout.split("\n", 1)[0].strip()
+    first_cursor(None)
     try:
         return input(prompt).strip()
     except EOFError:
@@ -118,6 +153,7 @@ def choose(
     fz = fzf_bin()
     if fz:
         argv = [fz, *fzf_args(prompt, expect, header)]
+        first_cursor(prompt)
         if more:
             status, out = _run_fed(argv, itertools.chain(items, more))
         else:
@@ -129,6 +165,7 @@ def choose(
         key, index = parse_fzf_output(out, expect)
         return None if index is None else (key, index)
 
+    first_cursor(None)
     items = [*items, *more]
     if header:
         print(header)

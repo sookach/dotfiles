@@ -1,6 +1,6 @@
-"""Kitty watcher for the picker's floating panel: no tab bar in it. See DESIGN.md, "The floating panel".
+"""Kitty watcher for the picker's floating panel: no tab bar, and where the cursor starts.
 
-tab_bar_min_tabs is one setting for every OS window, and it is 1 here, so the panel would show
+See DESIGN.md, "The floating panel". tab_bar_min_tabs is one setting for every OS window, and it is 1 here, so the panel would show
 a tab bar for its only tab. kitty has no documented way to hide it for one OS window; this sets
 what kitty itself keeps for each. If a later kitty drops it, the tab bar shows again and nothing
 else changes.
@@ -21,5 +21,8 @@ def on_resize(boss: Any, window: Any, data: dict[str, Any]) -> None:
             tabs.tab_bar.blank_rects = ()  # the ends of the bar, which kitty would go on painting
             tabs.mark_tab_bar_dirty()
             tabs.resize(only_tabs=True)
+            # Where the prompts "context> " and "command> " will have it. It cannot be seen yet
+            # (choose.first_cursor says why).
+            window.screen.cursor.x, window.screen.cursor.y = 11, 1
     except Exception as e:
         print(f"panel_watcher on_resize: {e}", file=sys.stderr)

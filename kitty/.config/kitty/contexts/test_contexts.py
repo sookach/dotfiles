@@ -1827,27 +1827,53 @@ class PanelTests(unittest.TestCase):
     def test_fzf_draws_the_border_in_the_panel_only(self) -> None:
         from contexts import choose as ch
 
+        theme = dict(l.split()[:2] for l in (CONFIG_DIR / "themes" / "cracked.conf").read_text().splitlines() if l[:1].isalpha())
         for alias, words in self.aliases("contexts/panel-macos.conf").items():
             with self.subTest(alias=alias):
                 self.assertIn("--env=CTX_PANEL=1", words[:words.index("kitty")])
-                self.assertFalse([w for w in words if w.startswith("--color")])  # a window's own background
+                # The background is a window's own, and the cursor starts in that color.
+                self.assertEqual([w for w in words if w.startswith("--color")], [f"--color=cursor={theme['background'].lower()}"])
+        self.assertIn(theme["cursor"].lower(), ch.SHOW_CURSOR)
         with mock.patch.dict(os.environ, {"CTX_PANEL": "1"}):
             self.assertIn("--border=rounded", ch.fzf_args("x> "))
         with mock.patch.dict(os.environ):
             os.environ.pop("CTX_PANEL", None)
             self.assertNotIn("--border=rounded", ch.fzf_args("x> "))
 
+    def test_the_first_list_has_the_cursor_wait_at_its_prompt(self) -> None:
+        from contexts import choose as ch
+
+        ended = mock.Mock(returncode=130, stdout="")
+        for panel, fzf, want in (("1", "/bin/fzf", "\033[?1049h\033[2;12H" + ch.SHOW_CURSOR), ("1", None, ch.SHOW_CURSOR), ("0", "/bin/fzf", "")):
+            with self.subTest(panel=panel, fzf=fzf), mock.patch.dict(os.environ, {"CTX_PANEL": panel}), \
+                    mock.patch.object(ch, "_cursor_waits", True), mock.patch.object(ch, "fzf_bin", return_value=fzf), \
+                    mock.patch.object(ch.subprocess, "run", return_value=ended), mock.patch("builtins.input", return_value=""), \
+                    mock.patch("builtins.print"), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                ch.choose(["a"], "context> ")
+                ch.choose(["a"], "where> ")  # a later one moves the cursor as usual
+                self.assertEqual(out.getvalue(), want)
+
+    def test_the_list_stays_until_the_panel_closes_or_a_message_comes(self) -> None:
+        from contexts import choose as ch, menu
+
+        for panel in ("1", "0"):
+            with self.subTest(panel=panel), mock.patch.dict(os.environ, {"CTX_PANEL": panel}), mock.patch.object(ch, "_cursor_waits", False), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual("--no-clear" in ch.fzf_args("x> "), panel == "1")
+                menu.default_ui().say("Failed: no")
+                self.assertEqual(out.getvalue(), ("\033[?1049l" if panel == "1" else "") + "Failed: no\n")
+
     def test_a_question_in_the_panel_is_asked_with_fzf(self) -> None:
         from contexts import choose as ch
 
         for status, out, want in ((1, "api \n", "api"), (1, "\n", ""), (130, "", None), (2, "", None)):
             with self.subTest(status=status, out=out), mock.patch.dict(os.environ, {"CTX_PANEL": "1"}), \
-                    mock.patch.object(ch, "fzf_bin", return_value="/bin/fzf"), \
+                    mock.patch.object(ch, "fzf_bin", return_value="/bin/fzf"), mock.patch.object(ch, "first_cursor"), \
                     mock.patch.object(ch.subprocess, "run", return_value=mock.Mock(returncode=status, stdout=out)) as run:
                 self.assertEqual(ch.ask("Context name: "), want)
                 self.assertIn("Context name: ", run.call_args[0][0])
         with mock.patch.dict(os.environ, {"CTX_PANEL": "1"}), mock.patch.object(ch, "fzf_bin", return_value=None), \
-                mock.patch("builtins.input", return_value=" api "):
+                mock.patch.object(ch, "first_cursor"), mock.patch("builtins.input", return_value=" api "):
             self.assertEqual(ch.ask("Context name: "), "api")
 
     def test_fzf_has_the_colors_it_has_in_the_shell(self) -> None:
@@ -1868,6 +1894,7 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(tabs.tab_bar.blank_rects, ())
         tabs.mark_tab_bar_dirty.assert_called_once_with()
         tabs.resize.assert_called_once_with(only_tabs=True)
+        self.assertEqual((window.screen.cursor.x, window.screen.cursor.y), (11, 1))  # as choose.first_cursor has it
 
 
 class DamagedOpenListTests(_StoreTest):
