@@ -36,14 +36,14 @@ def hide_tab_bar(boss: Any, os_window_id: int) -> None:
 def round_corners(boss: Any, os_window_id: int) -> None:
     """macOS only: clip the window's content to rounded corners and draw a line along them.
 
-    The line has the color kitty gives the border of an active window.
+    The line has the color of the theme's text: that of a window border is too dark to be seen here.
     """
     if sys.platform != "darwin" or RADIUS <= 0:
         return
     from kitty.fast_data_types import cocoa_window_id, get_options
 
-    color = get_options().active_border_color
-    rgb = (color.red / 255, color.green / 255, color.blue / 255) if color is not None else None
+    color = get_options().foreground
+    rgb = (color.red / 255, color.green / 255, color.blue / 255)
     style_cocoa_window(cocoa_window_id(os_window_id), RADIUS, BORDER, rgb)
 
 

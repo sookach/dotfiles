@@ -1825,7 +1825,11 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(lines[-1], "globinclude contexts/panel-${KITTY_OS}.conf")
 
     def test_the_panel_has_the_colors_of_the_theme(self) -> None:
-        self.assertNotIn("--color", (CONFIG_DIR / "contexts" / "panel-macos.conf").read_text())
+        theme = dict(l.split()[:2] for l in (CONFIG_DIR / "themes" / "cracked.conf").read_text().splitlines() if l[:1].isalpha())
+        want = f"--color=background={theme['selection_background'].lower()}"
+        for alias, words in self.aliases("contexts/panel-macos.conf").items():
+            with self.subTest(alias=alias):
+                self.assertEqual([w for w in words if w.startswith("--color")], [want])
 
     def test_fzf_has_the_colors_it_has_in_the_shell(self) -> None:
         zshrc = CONFIG_DIR.parents[2] / "zsh/.zshrc"
