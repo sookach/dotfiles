@@ -297,6 +297,24 @@ kitty.conf defines an action alias for each command (`ctx_*`), so a key can be m
 of them by name. Four are: cmd+shift+p (`ctx_menu`), cmd+k and ctrl+s, w, m (`ctx_open_context`),
 ctrl+s, w, k (`ctx_kill_context`) and ctrl+s, w, h (`ctx_hosts`).
 
+### The floating panel (macOS)
+
+On macOS, cmd+k and cmd+shift+p open the picker in a panel in the middle of the screen: an OS
+window of the same kitty, without a frame, above the others (`launch --type=os-panel`). kitty.conf
+includes `contexts/panel-<system>.conf`, and `panel-macos.conf` defines the two aliases again. The
+picker is the same program and is anchored the same way, so what it opens goes to the OS window
+the key was pressed in.
+
+- Only on macOS. On Linux kitty can do it in some desktops (not in GNOME on Wayland), and
+  shows an error in the others. There the picker opens in a tab.
+- In the panel, cmd+k and cmd+shift+p close it, and the keys for a new tab or split do nothing:
+  the panel is an OS window, so they would open inside it.
+- `panel_watcher.py` hides the tab bar in the panel.
+- It does not close when it loses the focus. kitty can only hide it then, and the picker would
+  stay behind, running.
+- kitty's quick-access-terminal kitten is not used: it is a kitty of its own, so the picker in
+  it could not open anything in this one.
+
 ## Remote hosts
 
 A context lives on one machine: the one that runs its zmx sessions. Its file is kept there

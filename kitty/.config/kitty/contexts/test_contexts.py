@@ -1729,7 +1729,7 @@ class RemoteControlConfigTests(unittest.TestCase):
         self.assertEqual(settings, [["allow_remote_control", "no"]])
 
     def test_every_launch_of_a_kitten_at_driver_is_granted_remote_control(self) -> None:
-        for name in ("kitty.conf", "contexts/startup.session"):
+        for name in ("kitty.conf", "contexts/panel-macos.conf", "contexts/startup.session"):
             lines = self._launch_lines(name)
             self.assertTrue(lines, f"{name}: found no launch of a `kitten @` driver")
             for line in lines:
@@ -1752,7 +1752,7 @@ class RemoteControlConfigTests(unittest.TestCase):
     def test_no_launch_line_names_a_user_s_home_directory(self) -> None:
         # The same files serve every machine and every user name. kitty expands ~ in the words
         # of a launch line in kitty.conf. In a session file it expands ~ in --cwd only.
-        for name in ("kitty.conf", "contexts/startup.session"):
+        for name in ("kitty.conf", "contexts/panel-macos.conf", "contexts/startup.session"):
             lines = self._launch_lines(name)
             self.assertTrue(lines)
             for line in lines:
@@ -1760,7 +1760,7 @@ class RemoteControlConfigTests(unittest.TestCase):
                     self.assertNotRegex(line, r"/Users/|/home/")
                     words = line.split()
                     file = next(w for w in words if w.endswith(self.DRIVERS))
-                    if name == "kitty.conf":
+                    if name.endswith(".conf"):
                         self.assertTrue(file.startswith("~/.config/kitty/"), file)
                     else:
                         self.assertIn("--cwd=~/.config/kitty", words[:words.index("kitty")])
@@ -1803,6 +1803,36 @@ class KeymapConfigTests(unittest.TestCase):
             with self.subTest(alias=alias):
                 self.assertIn(command, menu.COMMANDS)
         self.assertNotIn("--command", self.aliases["ctx_menu"])  # no command: the picker shows its base menu
+
+
+class PanelTests(unittest.TestCase):
+    """contexts/panel-macos.conf: the picker in a floating panel."""
+
+    def aliases(self, name: str) -> dict[str, list[str]]:
+        lines = [l.split() for l in (CONFIG_DIR / name).read_text().splitlines()]
+        return {w[1]: w[2:] for w in lines if w and w[0] == "action_alias"}
+
+    def test_the_panel_runs_what_the_tab_runs(self) -> None:
+        panel, tab = self.aliases("contexts/panel-macos.conf"), self.aliases("kitty.conf")
+        self.assertEqual(sorted(panel), ["ctx_menu", "ctx_open_context"])
+        for alias, words in panel.items():
+            with self.subTest(alias=alias):
+                self.assertIn("--type=os-panel", words)
+                self.assertEqual(words[words.index("kitty"):], tab[alias][tab[alias].index("kitty"):])
+
+    def test_it_is_included_after_every_alias_and_map_it_overrides(self) -> None:
+        lines = [l for l in (CONFIG_DIR / "kitty.conf").read_text().splitlines() if l and not l.startswith("#")]
+        self.assertEqual(lines[-1], "globinclude contexts/panel-${KITTY_OS}.conf")
+
+    def test_the_watcher_hides_the_tab_bar_once(self) -> None:
+        watcher = runpy.run_path(str(CONFIG_DIR / "contexts" / "panel_watcher.py"))
+        tabs = mock.Mock(tab_bar_hidden=False)
+        boss, window = mock.Mock(os_window_map={3: tabs}), mock.Mock(os_window_id=3)
+        tabs.resize.side_effect = lambda **_: watcher["on_resize"](boss, window, {})  # as kitty does
+        watcher["on_resize"](boss, window, {})
+        self.assertTrue(tabs.tab_bar_hidden)
+        tabs.mark_tab_bar_dirty.assert_called_once_with()
+        tabs.resize.assert_called_once_with(only_tabs=True)
 
 
 class DamagedOpenListTests(_StoreTest):
