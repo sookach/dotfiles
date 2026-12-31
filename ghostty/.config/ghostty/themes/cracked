@@ -1,0 +1,25 @@
+# cracked theme for ghostty: the colors of kitty/.config/kitty/themes/cracked.conf
+# Rex can import this file too (Settings > Themes > Import Theme).
+palette = 0=#080808
+palette = 1=#ffffff
+palette = 2=#d8d8d8
+palette = 3=#b8b8b8
+palette = 4=#787878
+palette = 5=#888888
+palette = 6=#a0a0a0
+palette = 7=#e0e0e0
+palette = 8=#585858
+palette = 9=#ffffff
+palette = 10=#ffffff
+palette = 11=#d0d0d0
+palette = 12=#d0d0d0
+palette = 13=#d0d0d0
+palette = 14=#d0d0d0
+palette = 15=#ffffff
+
+background = #080808
+foreground = #b8b8b8
+cursor-color = #ffffff
+cursor-text = #080808
+selection-background = #1a1a1a
+selection-foreground = #d0d0d0
