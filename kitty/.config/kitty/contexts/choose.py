@@ -14,6 +14,12 @@ import threading
 from typing import Iterable
 
 FZF_FALLBACK = "/opt/homebrew/bin/fzf"
+PANEL_BORDER = ("--border=rounded", "--color=border:#b8b8b8")  # the color of the theme's text
+
+
+def in_panel() -> bool:
+    """Whether this runs in the floating panel, which has no frame of its own (panel-macos.conf)."""
+    return os.environ.get("CTX_PANEL") == "1"
 
 
 def fzf_bin() -> str | None:
@@ -30,7 +36,27 @@ def fzf_args(prompt: str, expect: tuple[str, ...] = (), header: str | None = Non
         args += ["--expect", ",".join(expect)]
     if header:
         args += ["--header", header]
+    if in_panel():
+        args += PANEL_BORDER
     return args
+
+
+def ask(prompt: str) -> str | None:
+    """Ask for a line of text. "" for a blank answer, None if cancelled.
+
+    In the panel fzf asks, as a list without items: that way the question has the border too.
+    """
+    fz = fzf_bin() if in_panel() else None
+    if fz:
+        argv = [fz, "--print-query", "--info=hidden", "--no-separator", *fzf_args(prompt)]
+        done = subprocess.run(argv, input="", stdout=subprocess.PIPE, text=True)
+        if done.returncode not in (0, 1):  # 1: nothing matched, which is so for every answer
+            return None
+        return done.stdout.split("\n", 1)[0].strip()
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return None
 
 
 def parse_fzf_output(out: str, expect: tuple[str, ...] = ()) -> tuple[str | None, int | None]:

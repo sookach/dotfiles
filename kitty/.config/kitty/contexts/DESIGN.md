@@ -313,12 +313,11 @@ the key was pressed in.
   shows an error in the others. There the picker opens in a tab.
 - In the panel, cmd+k and cmd+shift+p close it, and the keys for a new tab or split do nothing:
   the panel is an OS window, so they would open inside it.
-- Its background is the theme's `selection_background`, a step lighter than that of a window: in
-  the same black, the panel could not be told from a kitty window behind it.
-- `panel_watcher.py` hides the tab bar in the panel, rounds its corners and draws a line around
-  it in the theme's `foreground`. kitty has no setting for these. The tab bar is an attribute of
-  kitty's own object for the OS window; the corners are set on the macOS window itself, through
-  the Objective-C runtime (`ctypes`). `RADIUS = 0` in that file turns the corners and line off.
+- fzf draws the rounded border (`CTX_PANEL=1` in the picker's environment, `choose.py`), and
+  questions are asked with fzf too, so that they have it. kitty cannot round the panel itself.
+  Its square corners lie outside the border, in the background of a kitty window, so over one
+  they are not seen. Setting them on the macOS window was tried and had no effect.
+- `panel_watcher.py` hides the tab bar in the panel.
 - It does not close when it loses the focus. kitty can only hide it then, and the picker would
   stay behind, running.
 - kitty's quick-access-terminal kitten is not used: it is a kitty of its own, so the picker in

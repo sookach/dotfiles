@@ -16,6 +16,7 @@ from typing import Callable, Iterator
 
 from . import actions, hosts, storage
 from . import kitty_remote as kr
+from .choose import ask as terminal_ask
 from .choose import choose as terminal_choose
 from .models import STATE_DETACHED, Context
 
@@ -40,19 +41,13 @@ class Caller:
 
 
 def default_ui() -> UI:
-    def ask(prompt: str) -> str | None:
-        try:
-            return input(prompt).strip()
-        except EOFError:
-            return None
-
     def confirm(prompt: str) -> bool:
-        return (ask(f"{prompt} [y/N] ") or "").lower() == "y"
+        return (terminal_ask(f"{prompt} [y/N] ") or "").lower() == "y"
 
     def say(message: str) -> None:
         print(message)
 
-    return UI(choose=terminal_choose, ask=ask, confirm=confirm, say=say)
+    return UI(choose=terminal_choose, ask=terminal_ask, confirm=confirm, say=say)
 
 
 def ctx_label(ctx: Context) -> str:
